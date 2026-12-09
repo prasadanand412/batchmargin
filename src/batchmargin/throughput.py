@@ -1,0 +1,113 @@
+from __future__ import annotations
+
+import gc
+from dataclasses import dataclass
+from statistics import median
+from time import perf_counter
+from typing import Callable, Iterable, Literal
+
+
+@dataclass(frozen=True)
+class ThroughputTrial:
+    batch_size: int
+    repeat: int
+    status: Literal["ok", "oom"]
+    seconds: float | None
+    samples_per_second: float | None
+    peak_reserved_bytes: int | None
+
+
+@dataclass(frozen=True)
+class BatchThroughput:
+    batch_size: int
+    trials: tuple[ThroughputTrial, ...]
+
+    @property
+    def median_samples_per_second(self) -> float | None:
+        values = [trial.samples_per_second for trial in self.trials if trial.samples_per_second is not None]
+        return median(values) if values else None
+
+
+@dataclass(frozen=True)
+class ThroughputReport:
+    device: str
+    batches: tuple[BatchThroughput, ...]
+
+    @property
+    def best_batch(self) -> int | None:
+        """Return the fastest median among sizes that completed every trial."""
+        scores = []
+        for batch in self.batches:
+            rate = batch.median_samples_per_second
+            if rate is not None and all(trial.status == "ok" for trial in batch.trials):
+                scores.append((rate, -batch.batch_size))
+        return -max(scores)[1] if scores else None
+
+
+def benchmark_throughput(
+    make_step: Callable[[int], Callable[[], None]],
+    batch_sizes: Iterable[int],
+    *,
+    device: str = "cuda:0",
+    warmup_steps: int = 3,
+    measured_steps: int = 10,
+    repeats: int = 3,
+) -> ThroughputReport:
+    """Compare CUDA step throughput with fresh state for every trial.
+
+    The factory receives the batch size and returns a callback that processes
+    exactly that many samples per call on the selected device. Setup and warmup
+    are outside the timer. Peak additional reserved VRAM includes both.
+    """
+    sizes = tuple(batch_sizes)
+    if not sizes or any(type(size) is not int or size < 1 for size in sizes):
+        raise ValueError("batch_sizes must contain positive integers")
+    if len(set(sizes)) != len(sizes):
+        raise ValueError("batch_sizes must be unique")
+    if warmup_steps < 0 or measured_steps < 1 or repeats < 1:
+        raise ValueError("Use nonnegative warmup_steps and positive measured_steps and repeats")
+    try:
+        import torch
+    except ImportError as exc:
+        raise RuntimeError("Install CUDA-enabled PyTorch in this Python environment.") from exc
+
+    target = torch.device(device)
+    if target.type != "cuda" or not torch.cuda.is_available():
+        raise RuntimeError("Throughput benchmarking requires an available CUDA device.")
+    results: dict[int, list[ThroughputTrial]] = {size: [] for size in sizes}
+
+    with torch.cuda.device(target):
+        def clear():
+            gc.collect()
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize(target)
+
+        for index in range(repeats):
+            offset = index % len(sizes)
+            for size in sizes[offset:] + sizes[:offset]:
+                clear()
+                already_reserved = torch.cuda.memory_reserved(target)
+                torch.cuda.reset_peak_memory_stats(target)
+                step = None
+                try:
+                    step = make_step(size)
+                    for _ in range(warmup_steps):
+                        step()
+                    torch.cuda.synchronize(target)
+                    started = perf_counter()
+                    for _ in range(measured_steps):
+                        step()
+                    torch.cuda.synchronize(target)
+                    elapsed = perf_counter() - started
+                    reserved = max(0, torch.cuda.max_memory_reserved(target) - already_reserved)
+                    trial = ThroughputTrial(
+                        size, index + 1, "ok", elapsed, size * measured_steps / elapsed, reserved
+                    )
+                except torch.cuda.OutOfMemoryError:
+                    trial = ThroughputTrial(size, index + 1, "oom", None, None, None)
+                finally:
+                    step = None
+                    clear()
+                results[size].append(trial)
+
+    return ThroughputReport(str(target), tuple(BatchThroughput(size, tuple(results[size])) for size in sizes))

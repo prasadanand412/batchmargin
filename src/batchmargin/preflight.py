@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable, Iterable, TypeVar
+
+from .cuda import Recommendation, find_batch_size
+from .dataloader import LoaderConfig, LoaderReport, benchmark_dataloader
+from .one_batch import OneBatchReport, OneBatchRun, check_one_batch
+from .throughput import BatchThroughput, ThroughputReport, benchmark_throughput
+
+
+if TYPE_CHECKING:
+    from torch import Tensor, nn
+    from torch.optim import Optimizer
+
+Batch = TypeVar("Batch")
+
+
+@dataclass(frozen=True)
+class PreflightWorkload:
+    make_one_batch_run: Callable[[], OneBatchRun]
+    make_step: Callable[[int], Callable[[], None]]
+    make_loader: Callable[[int, LoaderConfig], Iterable]
+    make_loader_step: Callable[[int], Callable[[object], None]]
+
+
+    @classmethod
+    def from_training(
+        cls,
+        *,
+        make_state: Callable[[], tuple[nn.Module, Optimizer]],
+        make_batch: Callable[[int], Batch],
+        loss: Callable[[nn.Module, Batch], Tensor],
+        make_loader: Callable[[int, LoaderConfig], Iterable[Batch]],
+        check_batch_size: int = 16,
+        train_step: Callable[[nn.Module, Optimizer, Batch], None] | None = None,
+    ) -> PreflightWorkload:
+        """Build the callbacks from shared, disposable training state.
+
+        An optional custom step drives the benchmarks. The one-batch check
+        still uses the supplied loss and a standard optimizer update.
+        """
+        if type(check_batch_size) is not int or check_batch_size < 1:
+            raise ValueError("check_batch_size must be a positive integer")
+
+        def standard_step(model, optimizer, batch):
+            optimizer.zero_grad(set_to_none=True)
+            loss(model, batch).backward()
+            optimizer.step()
+
+        update = standard_step if train_step is None else train_step
+
+        def make_one_batch_run():
+            model, optimizer = make_state()
+            batch = make_batch(check_batch_size)
+            return OneBatchRun(model, optimizer, lambda: loss(model, batch))
+
+        def make_loader_step(_):
+            model, optimizer = make_state()
+            model.train()
+            return lambda batch: update(model, optimizer, batch)
+
+        def make_step(size):
+            step = make_loader_step(size)
+            batch = make_batch(size)
+            return lambda: step(batch)
+
+        return cls(make_one_batch_run, make_step, make_loader, make_loader_step)
+
+
+@dataclass(frozen=True)
+class PreflightReport:
+    one_batch: OneBatchReport
+    memory: Recommendation | None = None
+    throughput: ThroughputReport | None = None
+    loader: LoaderReport | None = None
+    recommended_batch: int | None = None
+    stop_reason: str | None = None
+
+    def summary(self) -> str:
+        lines = [f"One-batch check: {self.one_batch.steps_completed} steps"]
+        if self.one_batch.losses:
+            lines.append(f"Loss: {self.one_batch.losses[0]:.4g} to {self.one_batch.losses[-1]:.4g}")
+        if self.one_batch.stop_reason != "completed":
+            lines.append(f"One-batch status: {self.one_batch.stop_reason}")
+        if self.one_batch.non_finite_parameters:
+            lines.append(f"Non-finite gradients: {', '.join(self.one_batch.non_finite_parameters)}")
+        if self.one_batch.missing_from_optimizer:
+            names = ", ".join(self.one_batch.missing_from_optimizer)
+            lines.append(f"Missing from optimizer: {names}")
+        if self.memory:
+            lines.append(f"Verified memory probe batch: {self.memory.verified_batch}")
+        if self.throughput:
+            lines.append(f"Fastest median batch: {self.throughput.best_batch}")
+            for batch in self.throughput.batches:
+                rate = batch.median_samples_per_second
+                completed = sum(trial.status == "ok" for trial in batch.trials)
+                if rate is None:
+                    lines.append(f"  Batch {batch.batch_size}: no completed trials")
+                else:
+                    peak_mib = _peak_reserved(batch) / 1024**2
+                    lines.append(
+                        f"  Batch {batch.batch_size}: {rate:.1f} samples/s | "
+                        f"{peak_mib:.1f} MiB peak reserved | {completed}/{len(batch.trials)} fit"
+                    )
+            lines.append(f"Recommended batch: {self.recommended_batch}")
+        if self.loader:
+            for result in self.loader.configurations:
+                rate = result.median_samples_per_second
+                wait = result.median_batch_wait_seconds
+                rates = f"{rate:.1f} samples/s | {1000 * wait:.2f} ms host wait" if rate is not None else "no completed trials"
+                lines.append(f"  {result.config}: {rates}")
+            lines.append(f"Fastest fully completed loader: {self.loader.best_config}")
+        if self.stop_reason:
+            lines.append(f"Stopped: {self.stop_reason}")
+        return "\n".join(lines)
+
+
+def run_preflight(
+    workload: PreflightWorkload,
+    batch_sizes: Iterable[int],
+    loader_configs: Iterable[LoaderConfig],
+    *,
+    cap: int,
+    device: str = "cuda:0",
+    headroom: float = 0.15,
+    near_tie: float = 0.02,
+    check_steps: int = 30,
+    probe_steps: int = 3,
+    warmup_steps: int = 3,
+    measured_steps: int = 10,
+    repeats: int = 3,
+) -> PreflightReport:
+    """Check training, find a batch that fits, compare speed, then tune loading."""
+    sizes = tuple(batch_sizes)
+    configs = tuple(loader_configs)
+    if cap < 1 or any(type(size) is not int or not 1 <= size <= cap for size in sizes):
+        raise ValueError("Candidate sizes must be positive integers within cap")
+    if not sizes or len(set(sizes)) != len(sizes) or not configs or len(set(configs)) != len(configs):
+        raise ValueError("Supply unique candidate sizes and loader configurations")
+    if not 0 <= near_tie < 1 or not 0 <= headroom < 1:
+        raise ValueError("near_tie and headroom must be in [0, 1)")
+    if min(check_steps, probe_steps, measured_steps, repeats) < 1 or warmup_steps < 0:
+        raise ValueError("Use positive step counts and repeats, with nonnegative warmup_steps")
+
+    check = check_one_batch(workload.make_one_batch_run, steps=check_steps)
+    if check.stop_reason != "completed" or check.missing_from_optimizer:
+        return PreflightReport(check, stop_reason="Fix the one-batch check before tuning.")
+
+    def probe(size):
+        step = workload.make_step(size)
+        for _ in range(probe_steps):
+            step()
+
+    memory = find_batch_size(probe, device=device, cap=cap, headroom=headroom)
+    if memory.verified_batch is None:
+        return PreflightReport(check, memory, stop_reason="No batch passed memory verification.")
+
+    eligible = tuple(size for size in sizes if size <= memory.verified_batch)
+    if not eligible:
+        eligible = (memory.verified_batch,)
+    timing = dict(device=device, warmup_steps=warmup_steps, measured_steps=measured_steps, repeats=repeats)
+    throughput = benchmark_throughput(workload.make_step, eligible, **timing)
+    recommended = _recommend(throughput, near_tie)
+    if recommended is None:
+        return PreflightReport(check, memory, throughput, stop_reason="No candidate completed all throughput trials.")
+
+    loader = benchmark_dataloader(
+        lambda config: workload.make_loader(recommended, config),
+        lambda: workload.make_loader_step(recommended),
+        configs, batch_size=recommended, **timing,
+    )
+    return PreflightReport(check, memory, throughput, loader, recommended)
+
+
+def _peak_reserved(batch: BatchThroughput) -> int:
+    return max(trial.peak_reserved_bytes for trial in batch.trials if trial.peak_reserved_bytes is not None)
+
+
+def _recommend(report: ThroughputReport, tolerance: float) -> int | None:
+    candidates = [
+        (batch, batch.median_samples_per_second)
+        for batch in report.batches
+        if batch.trials and all(trial.status == "ok" for trial in batch.trials)
+    ]
+    if not candidates:
+        return None
+    threshold = max(rate for _, rate in candidates) * (1 - tolerance)
+    tied = [batch for batch, rate in candidates if rate >= threshold]
+    return min(tied, key=lambda batch: (_peak_reserved(batch), batch.batch_size)).batch_size

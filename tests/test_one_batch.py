@@ -1,0 +1,73 @@
+import unittest
+
+from batchmargin import OneBatchRun, check_one_batch
+
+try:
+    import torch
+    from torch import nn
+except ImportError:
+    torch = None
+
+
+@unittest.skipIf(torch is None, "PyTorch is required")
+class OneBatchTests(unittest.TestCase):
+    def make_run(self, omit_first=False, non_finite=False):
+        model = nn.Sequential(nn.Linear(1, 1, bias=False), nn.Linear(1, 1, bias=False))
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.fill_(0.5)
+        optimizer = torch.optim.SGD(model[1].parameters() if omit_first else model.parameters(), lr=0.1)
+        batch = torch.ones(4, 1)
+        target = torch.ones(4, 1)
+
+        def loss():
+            value = nn.functional.mse_loss(model(batch), target)
+            return value * float("nan") if non_finite else value
+
+        return OneBatchRun(model, optimizer, loss)
+
+    def test_working_run_learns_and_updates_both_layers(self):
+        report = check_one_batch(self.make_run, steps=12)
+        self.assertEqual(report.steps_completed, 12)
+        self.assertLess(report.losses[-1], report.losses[0])
+        self.assertEqual(report.missing_from_optimizer, ())
+        self.assertTrue(all(item.changed for item in report.parameters))
+
+    def test_omitted_parameter_is_found_even_when_model_learns(self):
+        report = check_one_batch(lambda: self.make_run(omit_first=True), steps=12)
+        self.assertLess(report.losses[-1], report.losses[0])
+        self.assertEqual(report.missing_from_optimizer, ("0.weight",))
+        self.assertTrue(report.parameters[0].received_gradient)
+        self.assertFalse(report.parameters[0].changed)
+        self.assertTrue(report.parameters[1].changed)
+
+    def test_detached_loss_is_reported_without_updating_weights(self):
+        run = self.make_run()
+        report = check_one_batch(lambda: OneBatchRun(run.model, run.optimizer, lambda: run.loss().detach()))
+        self.assertEqual(report.stop_reason, "detached_loss")
+        self.assertEqual(report.steps_completed, 0)
+        self.assertFalse(any(item.changed for item in report.parameters))
+
+    def test_connected_loss_without_model_gradients_is_reported(self):
+        run = self.make_run()
+        independent_loss = torch.tensor(1.0, requires_grad=True)
+        report = check_one_batch(lambda: OneBatchRun(run.model, run.optimizer, lambda: independent_loss))
+        self.assertEqual(report.stop_reason, "no_parameter_gradients")
+        self.assertEqual(report.steps_completed, 0)
+
+    def test_non_finite_gradient_is_reported_before_update(self):
+        run = self.make_run()
+        with torch.no_grad():
+            run.model[0].weight.zero_()
+        loss = lambda: run.model[0].weight.sqrt().sum()
+        report = check_one_batch(lambda: OneBatchRun(run.model, run.optimizer, loss))
+        self.assertEqual(report.stop_reason, "non_finite_gradients")
+        self.assertEqual(report.non_finite_parameters, ("0.weight",))
+        self.assertEqual(report.steps_completed, 0)
+        self.assertFalse(any(item.changed for item in report.parameters))
+
+    def test_non_finite_loss_stops_before_update(self):
+        report = check_one_batch(lambda: self.make_run(non_finite=True), steps=12)
+        self.assertEqual(report.stop_reason, "non_finite_loss")
+        self.assertEqual(report.steps_completed, 0)
+        self.assertFalse(any(item.changed for item in report.parameters))

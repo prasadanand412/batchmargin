@@ -1,0 +1,36 @@
+name: Publish BatchMargin v0.3.1 to PyPI
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: batchmargin-pypi-v0.3.1
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'prasadanand412/batchmargin' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/batchmargin/
+    permissions:
+      id-token: write
+    steps:
+      - name: Download and verify the audited GitHub release wheel
+        shell: bash
+        run: |
+          wheel=batchmargin-0.3.1-py3-none-any.whl
+          mkdir -p dist
+          curl --fail --silent --show-error --location --retry 2 \
+            --proto '=https' --proto-redir '=https' \
+            --output "dist/$wheel" \
+            "https://github.com/prasadanand412/batchmargin/releases/download/v0.3.1/$wheel"
+          printf '%s  %s\n' \
+            'e2c12507d06cd2ffd9915fe98468d2f40fa70ee6dd82c7bf8decdcb5369738e3' \
+            "dist/$wheel" | sha256sum --check
+      - name: Publish the wheel using PyPI Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

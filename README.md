@@ -4,10 +4,10 @@ A local PyTorch preflight for single-GPU NVIDIA CUDA training. Check that your m
 
 ## Quickstart
 
-Use Python 3.10 or newer in an environment with [CUDA-enabled PyTorch](https://pytorch.org/get-started/locally/). Download the wheel from the GitHub release and run these commands from its folder.
+Use Python 3.10 or newer in an environment with [CUDA-enabled PyTorch](https://pytorch.org/get-started/locally/). Install BatchMargin from PyPI and run the preflight.
 
 ```console
-python -m pip install batchmargin-0.3.1-py3-none-any.whl
+python -m pip install batchmargin
 batchmargin preflight
 ```
 

@@ -1,3 +1,4 @@
+from .gradient_audit import GradientAudit, GradientComparison, audit_gradients
 from .shape_plan import ShapeRecommendation, VariableBatchPlan, plan_variable_batches
 from .oom_replay import OOMReplayReport, ReplayAttempt, ReplayConfig, replay_oom
 from .memory_growth import MemoryGrowthReport, MemorySample, check_memory_growth
@@ -10,6 +11,9 @@ from .throughput import BatchThroughput, ThroughputReport, ThroughputTrial, benc
 from .preflight import PreflightReport, PreflightWorkload, run_preflight
 
 __all__ = [
+    "GradientAudit",
+    "GradientComparison",
+    "audit_gradients",
     "ShapeRecommendation",
     "VariableBatchPlan",
     "plan_variable_batches",

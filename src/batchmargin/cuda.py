@@ -36,7 +36,9 @@ def find_batch_size(
     The callback should create and release its own model or disposable state,
     use only the supplied device, and include optimizer initialization if needed.
     The first small probe is logged as warmup and excluded from calibration.
-    CUDA allocator measurements do not capture every external allocation.
+    The peaks are additional bytes above the pre-probe allocator baselines.
+    Allocated bytes describe live tensor memory. Reserved bytes drive search
+    and verification. These measurements do not capture every external allocation.
     """
     if cap < 1:
         raise ValueError("cap must be at least 1")
@@ -65,16 +67,17 @@ def find_batch_size(
 
         def check(batch: int, phase: str) -> Probe:
             start = perf_counter()
-            clear()
             free_now, _ = torch.cuda.mem_get_info(target)
             budget = max(0, min(free_at_start, free_now) - margin)
             already_reserved = torch.cuda.memory_reserved(target)
+            already_allocated = torch.cuda.memory_allocated(target)
             torch.cuda.reset_peak_memory_stats(target)
             try:
                 workload(batch)
                 torch.cuda.synchronize(target)
                 reserved = max(0, torch.cuda.max_memory_reserved(target) - already_reserved)
-                result = Probe("ok" if reserved <= budget else "over_budget", reserved, budget)
+                allocated = max(0, torch.cuda.max_memory_allocated(target) - already_allocated)
+                result = Probe("ok" if reserved <= budget else "over_budget", reserved, budget, allocated)
             except torch.cuda.OutOfMemoryError:
                 result = Probe("oom", None, budget)
             finally:

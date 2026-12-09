@@ -4,15 +4,31 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "batchmargin"
-version = "0.3.1"
+version = "0.4.0"
 description = "Check and tune PyTorch training on CUDA with disposable benchmark runs."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
+authors = [{name = "prasadanand412"}]
+keywords = ["pytorch", "cuda", "vram", "batch-size", "dataloader", "gradient-accumulation"]
+classifiers = [
+    "Environment :: Console",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/prasadanand412/batchmargin"
+Repository = "https://github.com/prasadanand412/batchmargin"
+Documentation = "https://github.com/prasadanand412/batchmargin#readme"
+Issues = "https://github.com/prasadanand412/batchmargin/issues"
 
 [project.scripts]
 batchmargin = "batchmargin.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+batchmargin = ["py.typed"]

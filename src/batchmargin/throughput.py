@@ -11,10 +11,11 @@ from typing import Callable, Iterable, Literal
 class ThroughputTrial:
     batch_size: int
     repeat: int
-    status: Literal["ok", "oom"]
+    status: Literal["ok", "oom", "over_budget"]
     seconds: float | None
     samples_per_second: float | None
     peak_reserved_bytes: int | None
+    budget_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -35,7 +36,7 @@ class ThroughputReport:
 
     @property
     def best_batch(self) -> int | None:
-        """Return the fastest median among sizes that completed every trial."""
+        """Return the fastest median among sizes that completed every trial within budget."""
         scores = []
         for batch in self.batches:
             rate = batch.median_samples_per_second
@@ -52,12 +53,16 @@ def benchmark_throughput(
     warmup_steps: int = 3,
     measured_steps: int = 10,
     repeats: int = 3,
+    budget_bytes: int | None = None,
+    headroom_bytes: int = 0,
 ) -> ThroughputReport:
     """Compare CUDA step throughput with fresh state for every trial.
 
     The factory receives the batch size and returns a callback that processes
     exactly that many samples per call on the selected device. Setup and warmup
     are outside the timer. Peak additional reserved VRAM includes both.
+    When a budget or headroom is supplied, each trial is capped by both the
+    optional budget and current free VRAM minus the requested headroom.
     """
     sizes = tuple(batch_sizes)
     if not sizes or any(type(size) is not int or size < 1 for size in sizes):
@@ -66,6 +71,10 @@ def benchmark_throughput(
         raise ValueError("batch_sizes must be unique")
     if warmup_steps < 0 or measured_steps < 1 or repeats < 1:
         raise ValueError("Use nonnegative warmup_steps and positive measured_steps and repeats")
+    if budget_bytes is not None and (type(budget_bytes) is not int or budget_bytes < 0):
+        raise ValueError("budget_bytes must be a nonnegative integer")
+    if type(headroom_bytes) is not int or headroom_bytes < 0:
+        raise ValueError("headroom_bytes must be a nonnegative integer")
     try:
         import torch
     except ImportError as exc:
@@ -82,10 +91,16 @@ def benchmark_throughput(
             torch.cuda.empty_cache()
             torch.cuda.synchronize(target)
 
+        clear()
         for index in range(repeats):
             offset = index % len(sizes)
             for size in sizes[offset:] + sizes[:offset]:
-                clear()
+                trial_budget = None
+                if budget_bytes is not None or headroom_bytes:
+                    free_now, _ = torch.cuda.mem_get_info(target)
+                    trial_budget = max(0, free_now - headroom_bytes)
+                    if budget_bytes is not None:
+                        trial_budget = min(budget_bytes, trial_budget)
                 already_reserved = torch.cuda.memory_reserved(target)
                 torch.cuda.reset_peak_memory_stats(target)
                 step = None
@@ -100,11 +115,12 @@ def benchmark_throughput(
                     torch.cuda.synchronize(target)
                     elapsed = perf_counter() - started
                     reserved = max(0, torch.cuda.max_memory_reserved(target) - already_reserved)
+                    status = "over_budget" if trial_budget is not None and reserved > trial_budget else "ok"
                     trial = ThroughputTrial(
-                        size, index + 1, "ok", elapsed, size * measured_steps / elapsed, reserved
+                        size, index + 1, status, elapsed, size * measured_steps / elapsed, reserved, trial_budget
                     )
                 except torch.cuda.OutOfMemoryError:
-                    trial = ThroughputTrial(size, index + 1, "oom", None, None, None)
+                    trial = ThroughputTrial(size, index + 1, "oom", None, None, None, trial_budget)
                 finally:
                     step = None
                     clear()

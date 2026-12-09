@@ -9,6 +9,7 @@ class Probe:
     status: Literal["ok", "oom", "over_budget"]
     reserved_bytes: int | None
     budget_bytes: int
+    allocated_bytes: int | None = None
 
 
 Check = Callable[[int, str], Probe]

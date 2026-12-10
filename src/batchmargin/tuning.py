@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Iterable
+from typing import TYPE_CHECKING, Callable, Iterable, TypeVar
 
 from .dataloader import LoaderConfig
 from .preflight import PreflightReport, PreflightWorkload, run_preflight
@@ -11,11 +11,17 @@ if TYPE_CHECKING:
     from torch.utils.data import Dataset
 
 
+Batch = TypeVar("Batch")
+
+
 def tune(
     make_state: Callable[[], tuple[nn.Module, Optimizer]],
-    dataset: Dataset[tuple[Tensor, Tensor]],
-    loss_fn: Callable[[Tensor, Tensor], Tensor],
+    dataset: Dataset,
+    loss_fn: Callable[[Tensor, Tensor], Tensor] | None = None,
     *,
+    collate_fn: Callable[[list], Batch] | None = None,
+    batch_loss: Callable[[nn.Module, Batch], Tensor] | None = None,
+    train_step: Callable[[nn.Module, Optimizer, Batch], None] | None = None,
     batch_sizes: Iterable[int] = (8, 16, 32, 64),
     loader_configs: Iterable[LoaderConfig] = (LoaderConfig(0), LoaderConfig(0, True)),
     cap: int | None = None,
@@ -23,18 +29,21 @@ def tune(
     check_batch_size: int = 16,
     check_steps: int = 20,
     probe_steps: int = 3,
-    warmup_steps: int = 2,
-    measured_steps: int = 4,
+    warmup_steps: int = 3,
+    measured_steps: int = 10,
     repeats: int = 3,
     headroom: float = 0.15,
     verify_steps: int = 0,
 ) -> PreflightReport:
-    """Check and tune a map-style supervised dataset yielding input/target tensors.
+    """Check and tune an indexable supervised dataset.
 
-    The factory creates a fresh model on device and its optimizer for each trial.
-    The memory and training-step probes use the first examples in the dataset.
-    Use run_preflight to supply custom batching, collation, or training steps.
+    Use loss_fn for tensor pairs, or batch_loss for other batch layouts. A
+    custom batch_loss or train_step handles its own device transfer and
+    precision. The one-batch check always uses the loss and a standard
+    optimizer step. The factory creates fresh state for each trial.
     """
+    if (loss_fn is None) == (batch_loss is None):
+        raise ValueError("Supply exactly one of loss_fn or batch_loss.")
     try:
         from torch import Tensor
         from torch.utils.data import DataLoader, IterableDataset, default_collate
@@ -51,10 +60,12 @@ def tune(
     if not 1 <= check_batch_size <= length or not 1 <= limit <= length:
         raise ValueError("The dataset must contain enough examples for check_batch_size and cap.")
 
-    def make_batch(size):
-        return default_collate([dataset[index] for index in range(size)])
+    collate = default_collate if collate_fn is None else collate_fn
 
-    def loss(model, batch):
+    def make_batch(size):
+        return collate([dataset[index] for index in range(size)])
+
+    def tensor_pair_loss(model, batch):
         if not isinstance(batch, (tuple, list)) or len(batch) != 2 or not all(isinstance(item, Tensor) for item in batch):
             raise ValueError("tune() expects examples that collate into an input tensor and a target tensor.")
         inputs, targets = batch
@@ -65,12 +76,13 @@ def tune(
             raise ValueError("The dataset is too short for full loader trials at this batch size.")
         return DataLoader(
             dataset, batch_size=size, num_workers=config.num_workers,
-            pin_memory=config.pin_memory, drop_last=True,
+            pin_memory=config.pin_memory, drop_last=True, collate_fn=collate,
         )
 
     workload = PreflightWorkload.from_training(
-        make_state=make_state, make_batch=make_batch, loss=loss, make_loader=make_loader,
-        check_batch_size=check_batch_size,
+        make_state=make_state, make_batch=make_batch,
+        loss=tensor_pair_loss if batch_loss is None else batch_loss, make_loader=make_loader,
+        check_batch_size=check_batch_size, train_step=train_step,
     )
     return run_preflight(
         workload, sizes, loader_configs, cap=limit, device=device, headroom=headroom,

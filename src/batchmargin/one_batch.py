@@ -49,6 +49,15 @@ class OneBatchReport:
         return difference if isfinite(difference) else None
 
     @property
+    def relative_loss_drop(self) -> float | None:
+        """Return the observed decrease relative to the absolute first loss."""
+        change = self.observed_loss_change
+        if change is None or self.losses[0] == 0:
+            return None
+        relative = -change / abs(self.losses[0])
+        return relative if isfinite(relative) else None
+
+    @property
     def trainable_without_gradients(self) -> tuple[str, ...]:
         """Return trainable parameters never reached by backward during a completed check."""
         if self.stop_reason != "completed" or not self.steps_completed:

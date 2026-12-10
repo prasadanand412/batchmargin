@@ -11,8 +11,8 @@ from pathlib import Path
 
 from .cuda import find_batch_size
 from .dataloader import LoaderConfig
-from .preflight import PreflightReport, PreflightWorkload, run_preflight
-from .reporting import render_preflight_markdown
+from .preflight import DEFAULT_MIN_LOSS_DROP, PreflightReport, PreflightWorkload, run_preflight
+from .reporting import compare_preflight_reports, render_preflight_markdown
 
 MIB = 1024 ** 2
 
@@ -74,8 +74,8 @@ def _demo_workload(device: str) -> PreflightWorkload:
     from torch.utils.data import DataLoader, TensorDataset
 
     rng = torch.Generator().manual_seed(42)
-    labels = torch.arange(512) % 2
-    beats = torch.randn(512, 1, 256, generator=rng) * 0.25
+    labels = torch.arange(1024) % 2
+    beats = torch.randn(len(labels), 1, 256, generator=rng) * 0.25
     beats += (2 * labels - 1).view(-1, 1, 1)
     dataset = TensorDataset(beats, labels)
 
@@ -169,6 +169,8 @@ def _preflight_command(args: argparse.Namespace) -> int:
             raise ValueError("--precision and --sample-shape describe custom workloads only.")
         if args.sample_shape and any(size < 1 for size in args.sample_shape):
             raise ValueError("--sample-shape must contain positive dimensions.")
+        if not isfinite(args.min_loss_drop) or not 0 <= args.min_loss_drop <= 1:
+            raise ValueError("--min-loss-drop must be a finite fraction between 0 and 1.")
         if args.min_throughput is not None and (
             not isfinite(args.min_throughput) or args.min_throughput <= 0
         ):
@@ -201,7 +203,7 @@ def _preflight_command(args: argparse.Namespace) -> int:
         context = None
         if structured:
             context = {
-                "workload_id": args.workload_id or ("batchmargin-synthetic-ecg" if not args.workload else None),
+                "workload_id": args.workload_id or ("batchmargin-synthetic-ecg-v2" if not args.workload else None),
                 "gpu": label, "device": device,
                 "os": platform.platform(), "python": platform.python_version(), "pytorch": str(torch.__version__),
                 "backend": "rocm" if torch.version.hip else "cuda",
@@ -213,13 +215,16 @@ def _preflight_command(args: argparse.Namespace) -> int:
 
     return _show_preflight_report(
         report, label, json_output=args.json, markdown=args.markdown, minimum=args.min_throughput, context=context,
+        min_loss_drop=args.min_loss_drop, fail_on_warning=args.fail_on_warning,
     )
 
 
 def _show_preflight_report(
     report: PreflightReport, device_label: str, *, json_output: bool, markdown: bool = False,
     minimum: float | None = None, context: dict | None = None,
+    min_loss_drop: float = DEFAULT_MIN_LOSS_DROP, fail_on_warning: bool = False,
 ) -> int:
+    warnings = report.warnings(min_loss_drop)
     best = report.loader.best_result if report.loader else None
     error = report.stop_reason
     if best is None and not error:
@@ -231,13 +236,19 @@ def _show_preflight_report(
         threshold = {"minimum_samples_per_second": minimum, "observed_samples_per_second": observed, "passed": passed}
         if observed is not None and not passed and not error:
             error = f"Median loader throughput {observed:.3g} samples/s is below the required {minimum:.3g} samples/s."
+    warning_failure = bool(not error and fail_on_warning and warnings)
+    if warning_failure:
+        error = "Preflight produced warnings and --fail-on-warning was set."
     ok = error is None
     if json_output or markdown:
         payload = asdict(report)
         payload["benchmark_context"] = context
+        payload["warnings"] = [asdict(warning) for warning in warnings]
         one_batch = payload["one_batch"]
         one_batch["losses"] = [value if isfinite(value) else None for value in report.one_batch.losses]
         one_batch["observed_loss_change"] = report.one_batch.observed_loss_change
+        one_batch["relative_loss_drop"] = report.one_batch.relative_loss_drop
+        one_batch["min_relative_loss_drop"] = min_loss_drop
         one_batch["trainable_without_gradients"] = report.one_batch.trainable_without_gradients
         payload["best_loader"] = asdict(best.config) if best else None
         payload["loader_diagnosis"] = asdict(report.loader.diagnosis) if report.loader else None
@@ -249,13 +260,46 @@ def _show_preflight_report(
             _print_json("preflight", ok, payload, error=error)
     else:
         print(f"BatchMargin preflight | {device_label}")
-        print(report.summary())
+        print(report.summary(min_relative_loss_drop=min_loss_drop))
+        if warning_failure:
+            print(error)
         if threshold is not None:
             if threshold["passed"]:
                 print(f"Throughput check passed at {observed:.3g} samples/s (minimum {minimum:.3g}).")
             else:
                 print(f"Throughput check failed. {error}")
     return 0 if ok else 1
+
+
+def _compare_command(args: argparse.Namespace) -> int:
+    try:
+        reports = [json.loads(path.read_text(encoding="utf-8-sig")) for path in (args.baseline, args.candidate)]
+    except OSError as exc:
+        raise ValueError(f"Could not read a report: {exc}") from exc
+    comparison = compare_preflight_reports(*reports)
+    if args.json:
+        _print_json("compare", True, comparison)
+        return 0
+
+    before, after = (comparison[key] for key in ("baseline_context", "candidate_context"))
+    print(f"Baseline: {before.get('gpu')} | PyTorch {before.get('pytorch')}")
+    print(f"Candidate: {after.get('gpu')} | PyTorch {after.get('pytorch')}")
+    print(f"Workload: {before['workload_id']}")
+
+    def show(label, row):
+        print(
+            f"{label}: {row['baseline_samples_per_second']:.1f} to "
+            f"{row['candidate_samples_per_second']:.1f} samples/s ({row['relative_change']:+.1%})"
+        )
+
+    for row in comparison["batches"]:
+        show(f"Batch {row['batch_size']}", row)
+    if comparison["loaders"]:
+        print(f"Loader comparison at batch {comparison['loader_batch']}:")
+        for row in comparison["loaders"]:
+            config = row["config"]
+            show(f"  {config['num_workers']} workers, pin_memory={config['pin_memory']}", row)
+    return 0
 
 
 def main() -> int:
@@ -274,8 +318,10 @@ def main() -> int:
     preflight.add_argument("--loader-workers", nargs="+", type=int, default=[0], help="worker counts to test with and without pinning")
     preflight.add_argument("--check-steps", type=int, default=20)
     preflight.add_argument("--probe-steps", type=int, default=3)
-    preflight.add_argument("--warmup-steps", type=int, default=2)
-    preflight.add_argument("--measured-steps", type=int, default=4)
+    preflight.add_argument("--warmup-steps", type=int, default=3)
+    preflight.add_argument("--measured-steps", type=int, default=10)
+    preflight.add_argument("--min-loss-drop", type=float, default=DEFAULT_MIN_LOSS_DROP, help="minimum relative one-batch loss drop")
+    preflight.add_argument("--fail-on-warning", action="store_true", help="fail preflight on advisory warnings")
     preflight.add_argument("--repeats", type=int, default=3)
     preflight.add_argument("--verify-steps", type=int, default=0, help="optional fixed-batch memory-growth steps (at least 6)")
     preflight.add_argument("--min-throughput", type=float, help="required median loader samples per second")
@@ -286,10 +332,16 @@ def main() -> int:
     formats.add_argument("--json", action="store_true", help="Print a versioned JSON report")
     formats.add_argument("--markdown", action="store_true", help="Print a shareable Markdown report")
     demo.add_argument("--json", action="store_true", help="Print a versioned JSON report")
+    compare = commands.add_parser("compare", help="Compare compatible preflight JSON reports")
+    compare.add_argument("baseline", type=Path)
+    compare.add_argument("candidate", type=Path)
+    compare.add_argument("--json", action="store_true", help="Print a versioned JSON report")
     args = parser.parse_args()
     try:
         if args.command == "preflight":
             return _preflight_command(args)
+        if args.command == "compare":
+            return _compare_command(args)
         return run_demo(args.device, args.cap, args.headroom, json_output=args.json)
     except (RuntimeError, ValueError) as exc:
         if args.json:

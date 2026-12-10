@@ -4,7 +4,10 @@ import gc
 from dataclasses import dataclass
 from statistics import median
 from time import perf_counter
-from typing import Callable, Iterable, Literal
+from typing import Callable, Hashable, Iterable, Literal, TypeVar
+
+
+_Candidate = TypeVar("_Candidate", bound=Hashable)
 
 
 @dataclass(frozen=True)
@@ -69,6 +72,27 @@ def benchmark_throughput(
         raise ValueError("batch_sizes must contain positive integers")
     if len(set(sizes)) != len(sizes):
         raise ValueError("batch_sizes must be unique")
+    target, results = _benchmark_trials(
+        make_step, sizes, lambda size: size, device=device, warmup_steps=warmup_steps,
+        measured_steps=measured_steps, repeats=repeats, budget_bytes=budget_bytes,
+        headroom_bytes=headroom_bytes,
+    )
+    return ThroughputReport(target, tuple(BatchThroughput(size, tuple(results[size])) for size in sizes))
+
+
+def _benchmark_trials(
+    make_step: Callable[[_Candidate], Callable[[], None]],
+    candidates: tuple[_Candidate, ...],
+    batch_for: Callable[[_Candidate], int],
+    *,
+    device: str,
+    warmup_steps: int,
+    measured_steps: int,
+    repeats: int,
+    budget_bytes: int | None,
+    headroom_bytes: int,
+) -> tuple[str, dict[_Candidate, list[ThroughputTrial]]]:
+    """Run one CUDA session for an ordered set of trial candidates."""
     if warmup_steps < 0 or measured_steps < 1 or repeats < 1:
         raise ValueError("Use nonnegative warmup_steps and positive measured_steps and repeats")
     if budget_bytes is not None and (type(budget_bytes) is not int or budget_bytes < 0):
@@ -83,7 +107,7 @@ def benchmark_throughput(
     target = torch.device(device)
     if target.type != "cuda" or not torch.cuda.is_available():
         raise RuntimeError("Throughput benchmarking requires an available CUDA device.")
-    results: dict[int, list[ThroughputTrial]] = {size: [] for size in sizes}
+    results: dict[_Candidate, list[ThroughputTrial]] = {candidate: [] for candidate in candidates}
 
     with torch.cuda.device(target):
         def clear():
@@ -92,9 +116,10 @@ def benchmark_throughput(
             torch.cuda.synchronize(target)
 
         clear()
-        for index in range(repeats):
-            offset = index % len(sizes)
-            for size in sizes[offset:] + sizes[:offset]:
+        for repeat in range(1, repeats + 1):
+            offset = (repeat - 1) % len(candidates)
+            for candidate in candidates[offset:] + candidates[:offset]:
+                size = batch_for(candidate)
                 trial_budget = None
                 if budget_bytes is not None or headroom_bytes:
                     free_now, _ = torch.cuda.mem_get_info(target)
@@ -105,7 +130,7 @@ def benchmark_throughput(
                 torch.cuda.reset_peak_memory_stats(target)
                 step = None
                 try:
-                    step = make_step(size)
+                    step = make_step(candidate)
                     for _ in range(warmup_steps):
                         step()
                     torch.cuda.synchronize(target)
@@ -117,13 +142,13 @@ def benchmark_throughput(
                     reserved = max(0, torch.cuda.max_memory_reserved(target) - already_reserved)
                     status = "over_budget" if trial_budget is not None and reserved > trial_budget else "ok"
                     trial = ThroughputTrial(
-                        size, index + 1, status, elapsed, size * measured_steps / elapsed, reserved, trial_budget
+                        size, repeat, status, elapsed, size * measured_steps / elapsed, reserved, trial_budget
                     )
                 except torch.cuda.OutOfMemoryError:
-                    trial = ThroughputTrial(size, index + 1, "oom", None, None, None, trial_budget)
+                    trial = ThroughputTrial(size, repeat, "oom", None, None, None, trial_budget)
                 finally:
                     step = None
                     clear()
-                results[size].append(trial)
+                results[candidate].append(trial)
 
-    return ThroughputReport(str(target), tuple(BatchThroughput(size, tuple(results[size])) for size in sizes))
+    return str(target), results

@@ -186,6 +186,27 @@ class CLITests(unittest.TestCase):
         self.assertIn("**Result:** Failed", output.getvalue())
         self.assertIn("requires an available CUDA device", output.getvalue())
 
+    def test_advisory_warnings_preserve_report_and_can_fail_ci(self):
+        from batchmargin import MemoryGrowthReport
+
+        trial = ThroughputTrial(16, 1, "ok", 1.0, 100.0, 900)
+        loader = LoaderReport((LoaderResult(LoaderConfig(0), (LoaderTrial(trial, .01),)),))
+        param = ParameterCheck("aux.weight", True, True, False, False)
+        check = OneBatchReport((1.0, .995), 2, (param,), "completed")
+        growth = MemoryGrowthReport("cuda:0", (), "sustained_growth")
+        report = PreflightReport(check, loader=loader, verification=growth)
+        with patch("torch.cuda.is_available", return_value=True), patch("batchmargin.cli.run_preflight", return_value=report):
+            default, document = self.run_json("preflight")
+            strict, failed = self.run_json("preflight", "--fail-on-warning")
+            _, relaxed = self.run_json("preflight", "--min-loss-drop", "0.001")
+
+        self.assertEqual(default, 0)
+        self.assertEqual(strict, 1)
+        expected = ["loss_drop_below_threshold", "unused_trainable_parameters", "sustained_memory_growth"]
+        self.assertEqual([w["code"] for w in document["report"]["warnings"]], expected)
+        self.assertEqual(failed["report"]["warnings"], document["report"]["warnings"])
+        self.assertEqual([w["code"] for w in relaxed["report"]["warnings"]], expected[1:])
+
     def test_preflight_unavailable_device_returns_json_error(self):
         code, document = self.run_json("preflight", "--device", "cpu")
         self.assertEqual(code, 1)

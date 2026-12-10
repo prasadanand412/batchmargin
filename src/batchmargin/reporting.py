@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from math import isfinite
 from statistics import median
 
 
@@ -45,9 +46,11 @@ def render_preflight_markdown(document: Mapping) -> str:
     change = check.get("observed_loss_change")
     if change is not None:
         lines.append(f"- Observed loss change: {change:+.4g}.")
-    if check.get("trainable_without_gradients"):
+    if "warnings" not in report and check.get("trainable_without_gradients"):
         names = ", ".join(_escape(name) for name in check["trainable_without_gradients"])
         lines.append(f"- Trainable parameters without gradients: {names}.")
+    for warning in report.get("warnings", ()):
+        lines.append(f"- Warning: {_escape(warning['message'])}")
     if report.get("verification"):
         status = report["verification"]["status"]
         lines.append(f"- Longer verification: {_escape(status.replace('_', ' '))}.")
@@ -82,3 +85,93 @@ def render_preflight_markdown(document: Mapping) -> str:
             cells = (str(config["num_workers"]), "On" if config["pin_memory"] else "Off", *_trial_columns(trials))
             lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)
+
+
+def compare_preflight_reports(baseline: Mapping, candidate: Mapping) -> dict:
+    """Compare fully verified rates for an identical workload and trial protocol."""
+    reports = []
+    contexts = []
+    for document in (baseline, candidate):
+        if not isinstance(document, Mapping) or (
+            document.get("schema_version") != 1 or document.get("command") != "preflight"
+            or document.get("ok") is not True
+        ):
+            raise ValueError("Both inputs must be successful version 1 preflight reports.")
+        report = document.get("report")
+        context = report.get("benchmark_context") if isinstance(report, Mapping) else None
+        if not isinstance(context, Mapping):
+            raise ValueError("Both reports must include benchmark_context.")
+        reports.append(report)
+        contexts.append(context)
+    before, after = reports
+    first, second = contexts
+    for key in ("workload_id", "precision", "sample_shape", "settings"):
+        if not first.get(key) or not second.get(key):
+            raise ValueError(f"Both reports must specify {key}.")
+        if first[key] != second[key]:
+            raise ValueError(f"Benchmark context differs for {key}.")
+    if first.get("comparison_controls") != second.get("comparison_controls"):
+        raise ValueError("Benchmark context differs for comparison_controls.")
+
+    if not isinstance(first["settings"], Mapping):
+        raise ValueError("Both reports must include a settings object.")
+    expected_repeats = first["settings"].get("repeats")
+
+    def rate(trials):
+        if type(expected_repeats) is int and len(trials) != expected_repeats:
+            return None
+        values = []
+        for trial in trials:
+            value = trial["samples_per_second"]
+            if trial["status"] != "ok" or type(value) not in (int, float) or not isfinite(value) or value <= 0:
+                return None
+            values.append(value)
+        return median(values) if values else None
+
+    def changes(before_rows, after_rows, key, get_trials):
+        old_rows = {key(row): row for row in before_rows}
+        rows = []
+        for row in after_rows:
+            identity = key(row)
+            if identity not in old_rows:
+                continue
+            old = rate(get_trials(old_rows[identity]))
+            new = rate(get_trials(row))
+            if old is not None and new is not None:
+                rows.append((row, {
+                    "baseline_samples_per_second": old,
+                    "candidate_samples_per_second": new,
+                    "relative_change": new / old - 1,
+                }))
+        return rows
+
+    def loader_key(row):
+        config = row["config"]
+        return config["num_workers"], config["pin_memory"]
+
+    try:
+        batches = [
+            {"batch_size": row["batch_size"], **data}
+            for row, data in changes(
+                before["throughput"]["batches"], after["throughput"]["batches"],
+                lambda row: row["batch_size"], lambda row: row["trials"],
+            )
+        ]
+        loader_batch = before.get("recommended_batch")
+        loaders = []
+        if loader_batch is not None and loader_batch == after.get("recommended_batch"):
+            loaders = [
+                {"config": row["config"], **data}
+                for row, data in changes(
+                    before["loader"]["configurations"], after["loader"]["configurations"],
+                    loader_key, lambda row: [item["throughput"] for item in row["trials"]],
+                )
+            ]
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("A report is missing valid throughput or loader results.") from exc
+    if not batches and not loaders:
+        raise ValueError("The reports have no matching fully verified throughput trials.")
+    return {
+        "baseline_context": dict(first), "candidate_context": dict(second),
+        "batches": batches, "loaders": loaders, "loader_batch": loader_batch if loaders else None,
+    }

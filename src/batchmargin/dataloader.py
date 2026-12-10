@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from statistics import median
 from time import perf_counter
 from typing import Callable, Iterable, Literal
 
-from .throughput import ThroughputTrial, benchmark_throughput
+from .throughput import ThroughputTrial, _benchmark_trials
 
 
 @dataclass(frozen=True)
@@ -54,12 +54,15 @@ class LoaderReport:
 
     @property
     def best_result(self) -> LoaderResult | None:
-        eligible = [
-            result for result in self.configurations
-            if result.trials and all(item.throughput.status == "ok" for item in result.trials)
-            and result.median_samples_per_second is not None
-        ]
-        return max(eligible, key=lambda item: item.median_samples_per_second, default=None)
+        best = None
+        best_rate = None
+        for result in self.configurations:
+            if any(trial.throughput.status != "ok" for trial in result.trials):
+                continue
+            rate = result.median_samples_per_second
+            if rate is not None and (best_rate is None or rate > best_rate):
+                best, best_rate = result, rate
+        return best
 
     @property
     def best_config(self) -> LoaderConfig | None:
@@ -117,44 +120,41 @@ def benchmark_dataloader(
     configurations = tuple(configs)
     if not configurations or len(set(configurations)) != len(configurations):
         raise ValueError("configs must contain unique loader settings")
-    if repeats < 1:
-        raise ValueError("repeats must be positive")
-    results: dict[LoaderConfig, list[LoaderTrial]] = {config: [] for config in configurations}
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
+    waits: dict[LoaderConfig, list[list[float]]] = {config: [] for config in configurations}
 
-    def measure(config, repeat):
-        waits: list[float] = []
+    def factory(config):
+        trial_waits: list[float] = []
+        waits[config].append(trial_waits)
+        iterator = iter(make_loader(config))
+        step = make_step()
+        calls = 0
 
-        def factory(_):
-            iterator = iter(make_loader(config))
-            step = make_step()
-            calls = 0
+        def timed_step():
+            nonlocal calls
+            start = perf_counter() if calls >= warmup_steps else None
+            try:
+                batch = next(iterator)
+            except StopIteration as exc:
+                raise ValueError("The loader must yield enough full batches for warmup and measurement.") from exc
+            if start is not None:
+                trial_waits.append(perf_counter() - start)
+            calls += 1
+            step(batch)
 
-            def timed_step():
-                nonlocal calls
-                start = perf_counter()
-                try:
-                    batch = next(iterator)
-                except StopIteration as exc:
-                    raise ValueError("The loader must yield enough full batches for warmup and measurement.") from exc
-                if calls >= warmup_steps:
-                    waits.append(perf_counter() - start)
-                calls += 1
-                step(batch)
+        return timed_step
 
-            return timed_step
-
-        report = benchmark_throughput(
-            factory, [batch_size], device=device, warmup_steps=warmup_steps,
-            measured_steps=measured_steps, repeats=1,
-            budget_bytes=budget_bytes, headroom_bytes=headroom_bytes,
+    _, results = _benchmark_trials(
+        factory, configurations, lambda _: batch_size, device=device,
+        warmup_steps=warmup_steps, measured_steps=measured_steps, repeats=repeats,
+        budget_bytes=budget_bytes, headroom_bytes=headroom_bytes,
+    )
+    configurations_with_trials = []
+    for config in configurations:
+        trials = tuple(
+            LoaderTrial(trial, sum(timings) / measured_steps if trial.seconds is not None else None)
+            for trial, timings in zip(results[config], waits[config], strict=True)
         )
-        trial = replace(report.batches[0].trials[0], repeat=repeat)
-        wait = sum(waits) / measured_steps if trial.seconds is not None else None
-        return LoaderTrial(trial, wait)
-
-    for repeat in range(repeats):
-        offset = repeat % len(configurations)
-        for config in configurations[offset:] + configurations[:offset]:
-            results[config].append(measure(config, repeat + 1))
-
-    return LoaderReport(tuple(LoaderResult(config, tuple(results[config])) for config in configurations))
+        configurations_with_trials.append(LoaderResult(config, trials))
+    return LoaderReport(tuple(configurations_with_trials))

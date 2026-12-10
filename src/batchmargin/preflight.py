@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from typing import TYPE_CHECKING, Callable, Iterable, TypeVar
 
 from .cuda import Recommendation, find_batch_size
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
     from torch.optim import Optimizer
 
 Batch = TypeVar("Batch")
+DEFAULT_MIN_LOSS_DROP = 0.01
 
 
 @dataclass(frozen=True)
@@ -70,6 +72,12 @@ class PreflightWorkload:
 
 
 @dataclass(frozen=True)
+class PreflightWarning:
+    code: str
+    message: str
+
+
+@dataclass(frozen=True)
 class PreflightReport:
     one_batch: OneBatchReport
     memory: Recommendation | None = None
@@ -79,17 +87,41 @@ class PreflightReport:
     stop_reason: str | None = None
     verification: MemoryGrowthReport | None = None
 
-    def summary(self) -> str:
+    def warnings(self, min_relative_loss_drop: float = DEFAULT_MIN_LOSS_DROP) -> tuple[PreflightWarning, ...]:
+        if not isfinite(min_relative_loss_drop) or not 0 <= min_relative_loss_drop <= 1:
+            raise ValueError("Minimum relative loss drop must be a finite fraction between 0 and 1.")
+        warnings = []
+        change = self.one_batch.observed_loss_change
+        relative = self.one_batch.relative_loss_drop
+        if change is not None and change >= 0:
+            warnings.append(PreflightWarning("loss_not_decreasing", "One-batch loss did not decrease."))
+        elif relative is not None and relative < min_relative_loss_drop:
+            warnings.append(PreflightWarning(
+                "loss_drop_below_threshold",
+                f"One-batch loss fell {relative:.2%}, below the {min_relative_loss_drop:.2%} target.",
+            ))
+        unused = self.one_batch.trainable_without_gradients
+        if unused:
+            warnings.append(PreflightWarning(
+                "unused_trainable_parameters",
+                f"No gradient observed for trainable parameters: {', '.join(unused)}",
+            ))
+        if self.verification is not None and self.verification.status == "sustained_growth":
+            warnings.append(PreflightWarning(
+                "sustained_memory_growth", "Longer verification observed sustained allocated memory growth.",
+            ))
+        return tuple(warnings)
+
+    def summary(self, *, min_relative_loss_drop: float = DEFAULT_MIN_LOSS_DROP) -> str:
         lines = [f"One-batch check: {self.one_batch.steps_completed} steps"]
         if self.one_batch.losses:
             lines.append(f"Loss: {self.one_batch.losses[0]:.4g} to {self.one_batch.losses[-1]:.4g}")
         change = self.one_batch.observed_loss_change
         if change is not None:
-            verdict = "loss decreased" if change < 0 else "loss did not decrease"
-            lines.append(f"Observed loss change: {change:+.4g} ({verdict})")
-        unused = self.one_batch.trainable_without_gradients
-        if unused:
-            lines.append(f"No gradient observed for trainable parameters: {', '.join(unused)}")
+            relative = self.one_batch.relative_loss_drop
+            detail = f" ({relative:.2%} relative drop)" if relative is not None else ""
+            lines.append(f"Observed loss change: {change:+.4g}{detail}")
+        lines.extend(f"Warning: {item.message}" for item in self.warnings(min_relative_loss_drop))
         if self.one_batch.stop_reason != "completed":
             lines.append(f"One-batch status: {self.one_batch.stop_reason}")
         if self.one_batch.non_finite_parameters:

@@ -4,7 +4,7 @@ BatchMargin is a Python library for checking and tuning PyTorch training on a si
 
 ## Quickstart
 
-The custom-workload CLI, `tune()`, memory diagnostics, and Markdown reports are available from v0.5.0.
+The custom-workload CLI, `tune()`, memory diagnostics, and Markdown reports are available from v0.5.0. Report comparison and optional strict CI warnings are available from v0.6.0.
 
 Use Python 3.10 or newer in an environment with [CUDA-enabled PyTorch](https://pytorch.org/get-started/locally/). Install BatchMargin from PyPI and run the preflight.
 
@@ -19,6 +19,10 @@ In Google Colab, select a GPU runtime and run `%pip install batchmargin` followe
 
 A synthetic demo run on an RTX 5060 Laptop GPU measured 412.3 MiB peak allocated and 548.0 MiB peak reserved at batch 16.
 
+For a standard supervised dataset, start with [tune()](#tune-a-supervised-model). Use the [custom CLI workload](#run-your-workload-from-the-cli) for a script or CI job, and use [training memory diagnostics](#diagnose-training-memory-and-ooms) for a focused investigation.
+
+Memory and throughput benchmarks are verified on NVIDIA CUDA. ROCm PyTorch uses the same `cuda:0` device syntax, and reports can identify its runtime. Dedicated Radeon compatibility still needs validation.
+
 ## JSON reports for scripts
 
 Both CLI commands accept `--json` and emit a single versioned document on standard output.
@@ -32,7 +36,7 @@ Read `schema_version`, `ok`, `error` and `report`. The exit code is 0 when the r
 
 Batch recommendations optimize measured throughput within the VRAM budget. Validate convergence and learning-rate settings separately when changing the effective batch size.
 
-After a completed one-batch check, `observed_loss_change` gives the last measured loss minus the first. Both values are measured before their corresponding optimizer updates. A single observation yields no comparison. `trainable_without_gradients` lists trainable parameters that never received a gradient on that batch. The summaries report these findings as advisories. Conditional branches can legitimately be unused on a particular batch.
+After a completed one-batch check, `observed_loss_change` gives the last measured loss minus the first. Both values are measured before their corresponding optimizer updates. A single observation yields no comparison. `trainable_without_gradients` lists trainable parameters that never received a gradient on that batch. Preflight reports a `warnings` array with stable codes for flat or rising loss, a relative loss drop below the target, unused trainable parameters, and sustained allocated memory growth. The default target is 1% of the absolute initial loss. Use `--min-loss-drop 0.02` for a 2% target and add `--fail-on-warning` to use advisories as a CI gate. A zero initial loss has no relative drop, so the report gives the observed change. Conditional branches can legitimately be unused on a particular batch.
 
 Use `--min-throughput SAMPLES_PER_SECOND` with `preflight` to require the selected loader's median end-to-end rate. The threshold is inclusive. A failure returns exit code 1 and retains the report, including `throughput_check`. Choose a threshold using measurements from a consistent hardware and workload configuration.
 
@@ -46,6 +50,15 @@ batchmargin preflight my_workload.py:make_workload --workload-id ecg-rev1 --prec
 Both formats record the GPU, operating system, Python and PyTorch versions, runtime backend, and trial settings. For a custom workload, supply a stable `--workload-id` identifying the model and data revision. Supply `--precision` and `--sample-shape` to describe its settings. These labels describe what your factory already does. Sample dimensions exclude the batch dimension.
 
 The Markdown tables show throughput medians, trial ranges, allocator reservation peaks, and budget-fit counts. Keep comparisons to matching workload revisions, shapes, precision, and trial settings. Use `render_preflight_markdown(json.load(file))` to regenerate a report from archived version 1 preflight JSON.
+
+Compare two successful reports with matching workload IDs, precision labels, input shapes, and trial settings.
+
+```console
+batchmargin compare baseline.json candidate.json
+batchmargin compare baseline.json candidate.json --json
+```
+
+The comparison uses medians from configurations that fit in every trial. Loader rates are compared at a common selected batch size. The reports can come from different GPUs, operating systems, or PyTorch builds.
 
 ## Which tool fits your workflow?
 
@@ -85,7 +98,9 @@ report = tune(make_state, train_dataset, cross_entropy, batch_sizes=[8, 16, 32])
 print(report.summary())
 ```
 
-`make_state()` creates a fresh model on the selected device and its optimizer for each trial. `tune()` moves input and target tensors to that device. It uses the first examples for fixed-batch probes, so put representative samples early in the dataset. Supply enough examples for full loader batches through warmup and measurement, or lower the cap or step counts.
+`make_state()` creates a fresh model on the selected device and its optimizer for each trial. `tune()` moves input and target tensors to that device. It uses the first examples for fixed-batch probes, so put representative samples early in the dataset. Supply enough examples for full loader batches through warmup and measurement, or lower the cap or step counts. The CLI and `tune()` default to three warmup and ten measured steps. For a quicker screening pass, use one or two warmup steps and four measured steps.
+
+For dict or multi-input batches, pass `batch_loss(model, batch)` instead of `loss_fn` and supply a `collate_fn` if needed. Your batch loss handles device transfer and can enter autocast. Pass `train_step(model, optimizer, batch)` to run custom updates in the memory and throughput trials, including AMP. The one-batch check uses the loss and a standard optimizer update.
 
 Loader diagnosis compares the first tested configuration with the fastest eligible one. It reports an improvement when at least two trials per setting show separated throughput ranges and consistently lower host wait. Otherwise it reports an inconclusive result. The measurements can overlap GPU work, and the advisory does not assign a transfer or GPU bottleneck.
 
@@ -104,7 +119,7 @@ from batchmargin import PreflightWorkload
 
 def make_workload(*, device):
     rng = torch.Generator().manual_seed(42)
-    inputs = torch.randn(512, 16, generator=rng)
+    inputs = torch.randn(1024, 16, generator=rng)
     targets = (inputs[:, 0] > 0).long()
     dataset = TensorDataset(inputs, targets)
 
@@ -138,7 +153,7 @@ batchmargin preflight my_workload.py:make_workload --batch-sizes 8 16 32 64 --js
 
 The CLI also accepts an importable reference such as `my_project.workloads:make_workload`. It executes Python from that reference, so use files or modules you trust. In JSON mode, Python prints from the workload are redirected to stderr. Send subprocess and worker logs to stderr as well.
 
-Use `--loader-workers 0 2` to test each worker count with and without pinned memory. Use `--cap` to set the upper bound on the memory search and `--headroom` to reserve a fraction of available VRAM. See `batchmargin preflight --help` for repeat and step counts. Batch and loader factories must support the requested sizes and provide full batches for both warmup and measurement.
+Preflight starts with zero DataLoader workers so file-based workloads and notebooks can run without multiprocessing setup. Use `--loader-workers 0 1 2` to test each worker count with and without pinned memory. On Windows, use importable dataset and collate definitions when enabling workers. Use `--cap` to set the upper bound on the memory search and `--headroom` to reserve a fraction of available VRAM. See `batchmargin preflight --help` for repeat and step counts. Batch and loader factories must support the requested sizes and provide full batches for both warmup and measurement.
 
 ## Diagnose training memory and OOMs
 

@@ -1,6 +1,7 @@
+from copy import deepcopy
 import unittest
 
-from batchmargin import render_preflight_markdown
+from batchmargin import compare_preflight_reports, render_preflight_markdown
 
 
 class MarkdownReportTests(unittest.TestCase):
@@ -31,3 +32,41 @@ class MarkdownReportTests(unittest.TestCase):
     def test_rejects_another_report_type(self):
         with self.assertRaisesRegex(ValueError, "version 1"):
             render_preflight_markdown({"schema_version": 2, "command": "preflight"})
+
+
+class CompareReportsTests(unittest.TestCase):
+    def document(self, rate):
+        trial = {"samples_per_second": rate, "status": "ok"}
+        return {
+            "schema_version": 1, "command": "preflight", "ok": True,
+            "report": {
+                "benchmark_context": {
+                    "workload_id": "same-model-v1", "precision": "fp32", "sample_shape": [16],
+                    "settings": {"repeats": 1},
+                },
+                "recommended_batch": 16,
+                "throughput": {"batches": [{"batch_size": 16, "trials": [trial]}]},
+                "loader": {"configurations": [{
+                    "config": {"num_workers": 0, "pin_memory": False}, "trials": [{"throughput": trial}],
+                }]},
+            },
+        }
+
+    def test_comparison_matches_workload_and_loader_batch(self):
+        before, after = self.document(100), self.document(125)
+        after["report"]["benchmark_context"]["gpu"] = "Another GPU"
+        result = compare_preflight_reports(before, after)
+        self.assertEqual(result["batches"][0]["relative_change"], .25)
+        self.assertEqual(result["loaders"][0]["relative_change"], .25)
+        after["report"]["recommended_batch"] = 32
+        self.assertEqual(compare_preflight_reports(before, after)["loaders"], [])
+
+    def test_rejects_different_precision_and_excludes_failed_trials(self):
+        before = self.document(100)
+        after = deepcopy(before)
+        after["report"]["benchmark_context"]["precision"] = "bf16"
+        with self.assertRaisesRegex(ValueError, "precision"):
+            compare_preflight_reports(before, after)
+        before["report"]["throughput"]["batches"][0]["trials"][0]["status"] = "oom"
+        with self.assertRaisesRegex(ValueError, "no matching"):
+            compare_preflight_reports(before, before)

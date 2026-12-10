@@ -1,16 +1,12 @@
+from contextlib import nullcontext
+from itertools import count
+import sys
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from batchmargin import LoaderConfig, LoaderReport, LoaderResult, LoaderTrial, benchmark_dataloader
-from batchmargin.throughput import BatchThroughput, ThroughputReport, ThroughputTrial
-
-
-def fake_throughput(factory, sizes, *, warmup_steps, measured_steps, **kwargs):
-    step = factory(sizes[0])
-    for _ in range(warmup_steps + measured_steps):
-        step()
-    trial = ThroughputTrial(sizes[0], 1, "ok", 1.0, 12.0, 10)
-    return ThroughputReport("cuda:0", (BatchThroughput(sizes[0], (trial,)),))
+from batchmargin.throughput import ThroughputTrial
 
 
 class LoaderDiagnosisTests(unittest.TestCase):
@@ -38,7 +34,27 @@ class LoaderDiagnosisTests(unittest.TestCase):
 
 
 class DataLoaderTests(unittest.TestCase):
-    def test_counts_wait_only_during_measured_steps_and_rotates(self):
+    def setUp(self):
+        self.cuda = SimpleNamespace(
+            is_available=lambda: True,
+            device=Mock(return_value=nullcontext()),
+            empty_cache=Mock(),
+            synchronize=lambda device: None,
+            mem_get_info=lambda device: (2000, 3000),
+            memory_reserved=lambda device: 100,
+            reset_peak_memory_stats=lambda device: None,
+            max_memory_reserved=Mock(return_value=500),
+            OutOfMemoryError=MemoryError,
+        )
+        torch = SimpleNamespace(cuda=self.cuda, device=lambda device: SimpleNamespace(type="cuda"))
+        for fixture in (
+            patch.dict(sys.modules, {"torch": torch}),
+            patch("batchmargin.throughput.perf_counter", side_effect=count()),
+        ):
+            fixture.start()
+            self.addCleanup(fixture.stop)
+
+    def test_rotates_fresh_trials_and_reuses_cleanup_between_them(self):
         order, seen = [], []
         a, b = LoaderConfig(0), LoaderConfig(2, True)
 
@@ -46,41 +62,56 @@ class DataLoaderTests(unittest.TestCase):
             order.append(config)
             return iter(range(3))
 
-        with patch("batchmargin.dataloader.benchmark_throughput", side_effect=fake_throughput):
-            with patch("batchmargin.dataloader.perf_counter", side_effect=[0, 1, 3, 4, 7] * 4):
-                report = benchmark_dataloader(
-                    loader, lambda: seen.append, [a, b],
-                    batch_size=4, warmup_steps=1, measured_steps=2, repeats=2,
-                )
+        with patch("batchmargin.dataloader.perf_counter", side_effect=[1, 3, 4, 7] * 4) as timer:
+            report = benchmark_dataloader(
+                loader, lambda: seen.append, [a, b],
+                batch_size=4, warmup_steps=1, measured_steps=2, repeats=2,
+            )
         self.assertEqual(order, [a, b, b, a])
         self.assertEqual(seen, [0, 1, 2] * 4)
+        self.assertEqual(timer.call_count, 16)
+        self.assertEqual(self.cuda.empty_cache.call_count, 5)
+        self.cuda.device.assert_called_once()
         self.assertEqual(report.configurations[0].median_batch_wait_seconds, 2.5)
         self.assertEqual([item.throughput.repeat for item in report.configurations[0].trials], [1, 2])
 
     def test_over_budget_loader_is_ineligible_even_with_a_measured_rate(self):
-        config = LoaderConfig(0)
-
-        def over_budget(factory, sizes, **kwargs):
-            self.assertEqual(kwargs["budget_bytes"], 850)
-            self.assertEqual(kwargs["headroom_bytes"], 150)
-            factory(sizes[0])()
-            trial = ThroughputTrial(sizes[0], 1, "over_budget", 1.0, 12.0, 900, 850)
-            return ThroughputReport("cuda:0", (BatchThroughput(sizes[0], (trial,)),))
-
-        with patch("batchmargin.dataloader.benchmark_throughput", side_effect=over_budget):
-            report = benchmark_dataloader(
-                lambda _: [0], lambda: lambda batch: None, [config], batch_size=4,
-                warmup_steps=0, measured_steps=1, repeats=1, budget_bytes=850, headroom_bytes=150,
-            )
+        self.cuda.max_memory_reserved.return_value = 1000
+        report = benchmark_dataloader(
+            lambda _: [0], lambda: lambda batch: None, [LoaderConfig(0)], batch_size=4,
+            warmup_steps=0, measured_steps=1, repeats=1, budget_bytes=850, headroom_bytes=150,
+        )
 
         self.assertIsNone(report.best_config)
-        self.assertEqual(report.configurations[0].median_samples_per_second, 12)
-        self.assertIsNotNone(report.configurations[0].median_batch_wait_seconds)
+        result = report.configurations[0]
+        self.assertEqual(result.median_samples_per_second, 4)
+        self.assertIsNotNone(result.median_batch_wait_seconds)
+        self.assertEqual(result.trials[0].throughput.budget_bytes, 850)
+        self.assertEqual(result.trials[0].throughput.status, "over_budget")
+
+    def test_loader_setup_oom_keeps_next_trials_and_waits_aligned(self):
+        a, b = LoaderConfig(0), LoaderConfig(2)
+
+        def loader(config):
+            if config == a:
+                raise MemoryError("simulated OOM")
+            return iter([0])
+
+        report = benchmark_dataloader(
+            loader, lambda: lambda batch: None, [a, b], batch_size=4,
+            warmup_steps=0, measured_steps=1, repeats=2,
+        )
+
+        for trial in report.configurations[0].trials:
+            self.assertEqual(trial.throughput.status, "oom")
+            self.assertIsNone(trial.mean_batch_wait_seconds)
+        self.assertEqual(report.best_config, b)
+        self.assertEqual(self.cuda.empty_cache.call_count, 5)
 
     def test_short_loader_errors(self):
-        with patch("batchmargin.dataloader.benchmark_throughput", side_effect=fake_throughput):
-            with self.assertRaisesRegex(ValueError, "enough full batches"):
-                benchmark_dataloader(
-                    lambda config: [0], lambda: lambda batch: None, [LoaderConfig(0)],
-                    batch_size=4, warmup_steps=1, measured_steps=2,
-                )
+        with self.assertRaisesRegex(ValueError, "enough full batches"):
+            benchmark_dataloader(
+                lambda config: [0], lambda: lambda batch: None, [LoaderConfig(0)],
+                batch_size=4, warmup_steps=1, measured_steps=2,
+            )
+        self.assertEqual(self.cuda.empty_cache.call_count, 2)

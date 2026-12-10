@@ -12,7 +12,7 @@ from .throughput import BatchThroughput, ThroughputReport, ThroughputTrial, benc
 
 from .preflight import PreflightReport, PreflightWorkload, run_preflight
 from .tuning import tune
-from .reporting import render_preflight_markdown
+from .reporting import compare_preflight_reports, render_preflight_markdown
 
 __all__ = [
     "GradientAudit",
@@ -39,6 +39,7 @@ __all__ = [
     "run_preflight",
     "tune",
     "render_preflight_markdown",
+    "compare_preflight_reports",
     "LoaderConfig",
     "LoaderDiagnosis",
     "LoaderReport",

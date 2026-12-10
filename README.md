@@ -4,7 +4,7 @@ BatchMargin is a Python library for checking and tuning PyTorch training on a si
 
 ## Quickstart
 
-The gradient audit and JSON reports require version 0.4.0. To try that version directly from GitHub, run `python -m pip install git+https://github.com/prasadanand412/batchmargin.git@v0.4.0`.
+The custom-workload CLI, `tune()`, memory diagnostics, and Markdown reports are available from v0.5.0.
 
 Use Python 3.10 or newer in an environment with [CUDA-enabled PyTorch](https://pytorch.org/get-started/locally/). Install BatchMargin from PyPI and run the preflight.
 
@@ -21,7 +21,7 @@ A synthetic demo run on an RTX 5060 Laptop GPU measured 412.3 MiB peak allocated
 
 ## JSON reports for scripts
 
-Both synthetic demos accept `--json` and emit a single versioned document on standard output.
+Both CLI commands accept `--json` and emit a single versioned document on standard output.
 
 ```console
 batchmargin demo --cap 32 --json
@@ -30,7 +30,22 @@ batchmargin preflight --json > preflight.json
 
 Read `schema_version`, `ok`, `error` and `report`. The exit code is 0 when the requested demo succeeds or 1 if tuning or setup fails. CLI argument parsing errors use exit code 2. A partial report is available when a tuning stage stops early. Non-finite one-batch losses appear as `null` with the failure reason. The preflight JSON contains the raw repeats and the selected loader configuration. The text report shows the median and range when more than one repeat produced measurements.
 
-These commands test the built-in synthetic models. Use the Python API to check your own model. Batch recommendations optimize measured throughput within the VRAM budget. Validate convergence and learning-rate settings separately when changing the effective batch size.
+Batch recommendations optimize measured throughput within the VRAM budget. Validate convergence and learning-rate settings separately when changing the effective batch size.
+
+After a completed one-batch check, `observed_loss_change` gives the last measured loss minus the first. Both values are measured before their corresponding optimizer updates. A single observation yields no comparison. `trainable_without_gradients` lists trainable parameters that never received a gradient on that batch. The summaries report these findings as advisories. Conditional branches can legitimately be unused on a particular batch.
+
+Use `--min-throughput SAMPLES_PER_SECOND` with `preflight` to require the selected loader's median end-to-end rate. The threshold is inclusive. A failure returns exit code 1 and retains the report, including `throughput_check`. Choose a threshold using measurements from a consistent hardware and workload configuration.
+
+## Share and compare reports
+
+```console
+batchmargin preflight --markdown > preflight.md
+batchmargin preflight my_workload.py:make_workload --workload-id ecg-rev1 --precision fp32 --sample-shape 1 252 --json > preflight.json
+```
+
+Both formats record the GPU, operating system, Python and PyTorch versions, runtime backend, and trial settings. For a custom workload, supply a stable `--workload-id` identifying the model and data revision. Supply `--precision` and `--sample-shape` to describe its settings. These labels describe what your factory already does. Sample dimensions exclude the batch dimension.
+
+The Markdown tables show throughput medians, trial ranges, allocator reservation peaks, and budget-fit counts. Keep comparisons to matching workload revisions, shapes, precision, and trial settings. Use `render_preflight_markdown(json.load(file))` to regenerate a report from archived version 1 preflight JSON.
 
 ## Which tool fits your workflow?
 
@@ -57,6 +72,93 @@ Pass the workload to `run_preflight()` with candidate batch sizes and `LoaderCon
 Preflight checks the VRAM budget again during throughput and loader trials. Trials that exceed it still show their timings, and only candidates that fit in every trial qualify for a recommendation.
 
 You can also call the individual tools: `find_batch_size()`, `check_one_batch()`, `benchmark_throughput()`, `benchmark_dataloader()`, `check_memory_growth()`, `replay_oom()`, and `plan_variable_batches()`. Batch-size probes report additional peak allocated and reserved PyTorch memory above the pre-probe baselines. Allocated memory describes live tensors. Reserved memory is the allocator's reservation and drives the VRAM budget check. Recheck if GPU load, input shapes, model, precision, or optimizer changes.
+
+## Tune a supervised model
+
+For an indexable dataset yielding `(input_tensor, target_tensor)`, use `tune()` with a fresh-state factory and a scalar loss.
+
+```python
+from batchmargin import tune
+from torch.nn.functional import cross_entropy
+
+report = tune(make_state, train_dataset, cross_entropy, batch_sizes=[8, 16, 32])
+print(report.summary())
+```
+
+`make_state()` creates a fresh model on the selected device and its optimizer for each trial. `tune()` moves input and target tensors to that device. It uses the first examples for fixed-batch probes, so put representative samples early in the dataset. Supply enough examples for full loader batches through warmup and measurement, or lower the cap or step counts.
+
+Loader diagnosis compares the first tested configuration with the fastest eligible one. It reports an improvement when at least two trials per setting show separated throughput ranges and consistently lower host wait. Otherwise it reports an inconclusive result. The measurements can overlap GPU work, and the advisory does not assign a transfer or GPU bottleneck.
+
+## Run your workload from the CLI
+
+Put a factory in a Python file and return a `PreflightWorkload`. The CLI calls it once with the selected CUDA device as `device`, then uses its disposable callbacks for the trials.
+
+```python
+# my_workload.py
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
+
+from batchmargin import PreflightWorkload
+
+
+def make_workload(*, device):
+    rng = torch.Generator().manual_seed(42)
+    inputs = torch.randn(512, 16, generator=rng)
+    targets = (inputs[:, 0] > 0).long()
+    dataset = TensorDataset(inputs, targets)
+
+    def make_state():
+        model = nn.Linear(16, 2).to(device)
+        return model, torch.optim.AdamW(model.parameters(), lr=0.02)
+
+    def make_batch(size):
+        return inputs[:size].to(device), targets[:size].to(device)
+
+    def loss(model, batch):
+        x, y = batch
+        return nn.functional.cross_entropy(
+            model(x.to(device, non_blocking=True)), y.to(device, non_blocking=True),
+        )
+
+    def make_loader(size, config):
+        return DataLoader(
+            dataset, batch_size=size, num_workers=config.num_workers,
+            pin_memory=config.pin_memory, drop_last=True,
+        )
+
+    return PreflightWorkload.from_training(
+        make_state=make_state, make_batch=make_batch, loss=loss, make_loader=make_loader,
+    )
+```
+
+```console
+batchmargin preflight my_workload.py:make_workload --batch-sizes 8 16 32 64 --json > preflight.json
+```
+
+The CLI also accepts an importable reference such as `my_project.workloads:make_workload`. It executes Python from that reference, so use files or modules you trust. In JSON mode, Python prints from the workload are redirected to stderr. Send subprocess and worker logs to stderr as well.
+
+Use `--loader-workers 0 2` to test each worker count with and without pinned memory. Use `--cap` to set the upper bound on the memory search and `--headroom` to reserve a fraction of available VRAM. See `batchmargin preflight --help` for repeat and step counts. Batch and loader factories must support the requested sizes and provide full batches for both warmup and measurement.
+
+## Diagnose training memory and OOMs
+
+```python
+from batchmargin import explain_oom, profile_training_memory
+
+profile = profile_training_memory(make_one_batch_run, steps=2)
+print(profile.summary())
+
+if profile.oom_message:
+    print(explain_oom(profile.oom_message, memory_profile=profile).summary())
+```
+
+The factory returns a disposable `OneBatchRun`. The profiler synchronizes phases and measures allocator peaks during setup, gradient reset, forward, backward, and the optimizer step. It counts known dense parameter, buffer, gradient, and optimizer storage after each phase. Shared storage is counted once. The unattributed value is a measurement at that boundary and can include input tensors, retained activations, and workspace memory. Use an isolated device for the comparison.
+
+`explain_oom(replay_report)` summarizes fields present in a PyTorch OOM and lists the replay shapes and precision settings that completed. A measured memory profile can supply additional phase context.
+
+Two disposable ECG CNN steps on an RTX 5060 at batch 128 peaked during the second backward pass. BatchMargin measured 79,682,560 allocated bytes. Mosaic reported 79,676,376 bytes from the same run, a difference of 6,184 bytes. Use [PyTorch Mosaic](https://docs.pytorch.org/tutorials/beginner/mosaic_memory_profiling_tutorial.html) for detailed snapshot categories and stacks.
+
+Use `--verify-steps 30` to add a fixed-batch memory-growth check after preflight. It appears under `verification` in JSON. Sustained growth is advisory. An OOM withdraws the recommendation and fails the CLI. This repeats the workload's fixed-batch step with fresh state at the recommended size.
 
 ## Check gradient accumulation
 
@@ -104,6 +206,30 @@ On one Windows laptop with an **NVIDIA RTX 5060 Laptop GPU**, both search method
 These measurements came from the original notebook 07 run on PyTorch `2.12.0.dev20260408+cu128` (CUDA 12.8). The speedups were 3.0× to 4.0× in three configurations. In the encoder-decoder BF16 case, the 20.1× result included two especially expensive over-budget baseline probes at batches 128 and 96.
 
 To reproduce, download `training_data.zip` from the [DENTEX release](https://zenodo.org/records/7812323). Extract the PNGs inside `training_data/quadrant-enumeration-disease/xrays/` directly into `data/dentex-train-full/`. Install NumPy, Pillow, and a Jupyter environment in the same Python environment. Open [notebook 07](07-dentex-doubling-comparison.ipynb) from the repo root and run all cells. Its CSVs appear under `results/`. [Notebook 17](17-dentex-shape-planner.ipynb) uses 48 of these images to verify batch sizes at three resolutions.
+
+### Real-model loader comparison
+
+MedVision's 1D ECG CNN on 42,537 MIT-BIH training beats, Windows 11, RTX 5060 Laptop GPU, PyTorch `2.12.0.dev20260408+cu128`, FP32, batch 64, zero workers. Each configuration ran five trials with three warmup and twenty measured steps per trial.
+
+| Run | Pinned memory | Median samples/s | Trial range | Median host wait |
+| --- | --- | ---: | ---: | ---: |
+| 1 | Off | 24,449.6 | 17,251.0–25,255.2 | 0.454 ms |
+| 1 | On | 19,224.9 | 17,687.6–23,530.5 | 0.626 ms |
+| 2 | Off | 18,152.7 | 16,848.2–21,671.9 | 0.573 ms |
+| 2 | On | 18,018.7 | 13,386.5–19,599.3 | 0.609 ms |
+
+The ranges overlapped in both runs. The loader diagnosis was inconclusive on this workload.
+
+### Matched T4 and RTX 5060 checks
+
+BatchMargin's development build ran the same synthetic workloads in both environments with FP32, TF32 disabled, and five repeats per setting. The T4 ran Colab Linux with PyTorch 2.14.1 and CUDA 13.0. The RTX 5060 Laptop GPU ran Windows 11 with PyTorch 2.12 dev and CUDA 12.8. These results compare the full environments.
+
+| Training-step benchmark, batch 32 | Tesla T4 | RTX 5060 Laptop GPU |
+| --- | ---: | ---: |
+| Small ECG CNN | 22,186 samples/s | 18,739 samples/s |
+| Image CNN, 1.17M parameters, 128 × 128 inputs | 726 samples/s | 1,002 samples/s |
+
+At batch 32 with pinned memory off, median end-to-end throughput on the larger model was 714 samples/s on the T4 and 966 on the RTX 5060. Both runs reached the configured batch search cap of 32.
 
 ## Development
 

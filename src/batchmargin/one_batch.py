@@ -41,6 +41,21 @@ class OneBatchReport:
     non_finite_parameters: tuple[str, ...] = ()
 
     @property
+    def observed_loss_change(self) -> float | None:
+        """Return last minus first observed loss for a completed run with at least two losses."""
+        if self.stop_reason != "completed" or len(self.losses) < 2:
+            return None
+        difference = self.losses[-1] - self.losses[0]
+        return difference if isfinite(difference) else None
+
+    @property
+    def trainable_without_gradients(self) -> tuple[str, ...]:
+        """Return trainable parameters never reached by backward during a completed check."""
+        if self.stop_reason != "completed" or not self.steps_completed:
+            return ()
+        return tuple(item.name for item in self.parameters if item.trainable and not item.received_gradient)
+
+    @property
     def missing_from_optimizer(self) -> tuple[str, ...]:
         """Return trainable parameters that received gradients but were omitted."""
         return tuple(

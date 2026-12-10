@@ -30,6 +30,7 @@ class ReplayAttempt:
     free_before_bytes: int
     peak_reserved_bytes: int
     seconds: float
+    oom_message: str | None = None
 
 
 @dataclass(frozen=True)
@@ -94,17 +95,19 @@ def replay_oom(
 
             started = perf_counter()
             status: Literal["ok", "oom"] = "ok"
+            message = None
             try:
                 workload(config)
                 torch.cuda.synchronize(target)
-            except torch.cuda.OutOfMemoryError:
+            except torch.cuda.OutOfMemoryError as error:
                 status = "oom"
+                message = str(error)
             finally:
                 seconds = perf_counter() - started
                 peak = max(0, torch.cuda.max_memory_reserved(target) - already_reserved)
                 gc.collect()
                 torch.cuda.empty_cache()
-            return ReplayAttempt(config, status, free_before, peak, seconds)
+            return ReplayAttempt(config, status, free_before, peak, seconds, message)
 
         first = attempt(original)
         replays = tuple(attempt(config) for config in candidates) if first.status == "oom" else ()

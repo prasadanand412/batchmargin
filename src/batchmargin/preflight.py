@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Callable, Iterable, TypeVar
 
 from .cuda import Recommendation, find_batch_size
 from .dataloader import LoaderConfig, LoaderReport, benchmark_dataloader
+from .memory_growth import MemoryGrowthReport, check_memory_growth
 from .one_batch import OneBatchReport, OneBatchRun, check_one_batch
 from .throughput import BatchThroughput, ThroughputReport, ThroughputTrial, benchmark_throughput
 
@@ -76,11 +77,19 @@ class PreflightReport:
     loader: LoaderReport | None = None
     recommended_batch: int | None = None
     stop_reason: str | None = None
+    verification: MemoryGrowthReport | None = None
 
     def summary(self) -> str:
         lines = [f"One-batch check: {self.one_batch.steps_completed} steps"]
         if self.one_batch.losses:
             lines.append(f"Loss: {self.one_batch.losses[0]:.4g} to {self.one_batch.losses[-1]:.4g}")
+        change = self.one_batch.observed_loss_change
+        if change is not None:
+            verdict = "loss decreased" if change < 0 else "loss did not decrease"
+            lines.append(f"Observed loss change: {change:+.4g} ({verdict})")
+        unused = self.one_batch.trainable_without_gradients
+        if unused:
+            lines.append(f"No gradient observed for trainable parameters: {', '.join(unused)}")
         if self.one_batch.stop_reason != "completed":
             lines.append(f"One-batch status: {self.one_batch.stop_reason}")
         if self.one_batch.non_finite_parameters:
@@ -116,6 +125,21 @@ class PreflightReport:
                 over_budget = sum(item.throughput.status == "over_budget" for item in result.trials)
                 lines.append(f"  {result.config}: {rates} | {fit}/{len(result.trials)} fit | {over_budget} over budget")
             lines.append(f"Fastest loader within budget: {self.loader.best_config}")
+            diagnosis = self.loader.diagnosis
+            if diagnosis.throughput_gain_fraction is not None:
+                lines.append(
+                    f"Loader change {diagnosis.baseline_config} to {diagnosis.compared_config} "
+                    f"improved median throughput by {diagnosis.throughput_gain_fraction:.1%} "
+                    "and reduced host wait across trials."
+                )
+            else:
+                lines.append("Loader diagnosis: inconclusive.")
+        if self.verification is not None:
+            change = self.verification.allocated_growth_bytes
+            verification = f"Longer verification: {self.verification.status.replace('_', ' ')}."
+            if change is not None:
+                verification += f" Observed allocated change {change / 1024**2:+.2f} MiB."
+            lines.append(verification)
         if self.stop_reason:
             lines.append(f"Stopped: {self.stop_reason}")
         return "\n".join(lines)
@@ -135,6 +159,7 @@ def run_preflight(
     warmup_steps: int = 3,
     measured_steps: int = 10,
     repeats: int = 3,
+    verify_steps: int = 0,
 ) -> PreflightReport:
     """Check training, find a batch that fits, compare speed, then tune loading."""
     sizes = tuple(batch_sizes)
@@ -147,6 +172,9 @@ def run_preflight(
         raise ValueError("near_tie and headroom must be in [0, 1)")
     if min(check_steps, probe_steps, measured_steps, repeats) < 1 or warmup_steps < 0:
         raise ValueError("Use positive step counts and repeats, with nonnegative warmup_steps")
+
+    if type(verify_steps) is not int or (verify_steps != 0 and verify_steps < 6):
+        raise ValueError("verify_steps must be zero or at least six.")
 
     check = check_one_batch(workload.make_one_batch_run, steps=check_steps)
     if check.stop_reason != "completed" or check.missing_from_optimizer:
@@ -184,7 +212,19 @@ def run_preflight(
         lambda: workload.make_loader_step(recommended),
         configs, batch_size=recommended, **timing,
     )
-    return PreflightReport(check, memory, throughput, loader, recommended)
+    verification = None
+    if verify_steps and loader.best_config is not None:
+        verification = check_memory_growth(
+            lambda: workload.make_step(recommended), device=device,
+            warmup_steps=warmup_steps, measured_steps=verify_steps,
+        )
+        if verification.status == "oom":
+            return PreflightReport(
+                check, memory, throughput, loader,
+                stop_reason=f"Longer verification hit CUDA OOM at batch {recommended}.",
+                verification=verification,
+            )
+    return PreflightReport(check, memory, throughput, loader, recommended, verification=verification)
 
 
 def _describe_rate(rate: float | None, trials: Iterable[ThroughputTrial]) -> str:

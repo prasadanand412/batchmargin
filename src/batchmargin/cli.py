@@ -1,20 +1,28 @@
 import argparse
 import json
+import platform
+import sys
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from dataclasses import asdict
+from importlib import import_module
+from importlib.util import module_from_spec, spec_from_file_location
 from math import isfinite
+from pathlib import Path
 
 from .cuda import find_batch_size
 from .dataloader import LoaderConfig
-from .preflight import PreflightWorkload, run_preflight
+from .preflight import PreflightReport, PreflightWorkload, run_preflight
+from .reporting import render_preflight_markdown
 
 MIB = 1024 ** 2
 
 
+def _document(command: str, ok: bool, report: dict | None = None, error: str | None = None) -> dict:
+    return {"schema_version": 1, "command": command, "ok": ok, "error": error, "report": report}
+
+
 def _print_json(command: str, ok: bool, report: dict | None = None, error: str | None = None) -> None:
-    print(json.dumps(
-        {"schema_version": 1, "command": command, "ok": ok, "error": error, "report": report},
-        allow_nan=False,
-    ))
+    print(json.dumps(_document(command, ok, report, error), allow_nan=False))
 
 
 def run_demo(device: str, cap: int, headroom: float, *, json_output: bool = False) -> int:
@@ -60,17 +68,10 @@ def run_demo(device: str, cap: int, headroom: float, *, json_output: bool = Fals
     return 0
 
 
-def run_preflight_demo(device: str, *, json_output: bool = False) -> int:
-    try:
-        import torch
-        from torch import nn
-        from torch.utils.data import DataLoader, TensorDataset
-    except ImportError as exc:
-        raise RuntimeError("Install CUDA-enabled PyTorch before running the preflight demo.") from exc
-
-    target = torch.device(device)
-    if target.type != "cuda" or not torch.cuda.is_available():
-        raise RuntimeError("The preflight demo requires an available CUDA device.")
+def _demo_workload(device: str) -> PreflightWorkload:
+    import torch
+    from torch import nn
+    from torch.utils.data import DataLoader, TensorDataset
 
     rng = torch.Generator().manual_seed(42)
     labels = torch.arange(512) % 2
@@ -86,17 +87,17 @@ def run_preflight_demo(device: str, *, json_output: bool = False) -> int:
             nn.AdaptiveAvgPool1d(1),
             nn.Flatten(),
             nn.Linear(16, 2),
-        ).to(target)
+        ).to(device)
         return model, torch.optim.AdamW(model.parameters(), lr=0.02)
 
     def make_batch(size):
-        return beats[:size].to(target), labels[:size].to(target)
+        return beats[:size].to(device), labels[:size].to(device)
 
     def batch_loss(model, batch):
         inputs, targets = batch
         return nn.functional.cross_entropy(
-            model(inputs.to(target, non_blocking=True)),
-            targets.to(target, non_blocking=True),
+            model(inputs.to(device, non_blocking=True)),
+            targets.to(device, non_blocking=True),
         )
 
     def make_loader(size, config):
@@ -105,24 +106,155 @@ def run_preflight_demo(device: str, *, json_output: bool = False) -> int:
             pin_memory=config.pin_memory, drop_last=True,
         )
 
-    workload = PreflightWorkload.from_training(
+    return PreflightWorkload.from_training(
         make_state=make_state, make_batch=make_batch, loss=batch_loss, make_loader=make_loader,
     )
-    report = run_preflight(
-        workload, [8, 16, 32, 64], [LoaderConfig(0), LoaderConfig(0, True)],
-        device=str(target), cap=64, check_steps=20, warmup_steps=2, measured_steps=4, repeats=3,
+
+
+@contextmanager
+def _workload_factory(reference: str):
+    source, separator, attribute = reference.rpartition(":")
+    if not separator or not source or not attribute.isidentifier():
+        raise ValueError("Use workload.py:factory or package.module:factory.")
+
+    file = Path(source).resolve() if source.lower().endswith(".py") else None
+    directory = file.parent if file else Path.cwd()
+    added_module = None
+    original_path = sys.path[:]
+    sys.path.insert(0, str(directory))
+    try:
+        if file:
+            if not file.is_file():
+                raise ValueError(f"Workload file does not exist: {file}")
+            if not file.stem.isidentifier():
+                raise ValueError("The workload filename must be a valid Python module name.")
+            if file.stem in sys.modules:
+                raise ValueError(f"Module name {file.stem!r} is already in use. Choose a distinct filename.")
+            spec = spec_from_file_location(file.stem, file)
+            if spec is None or spec.loader is None:
+                raise ValueError(f"Could not load workload file: {file}")
+            module = module_from_spec(spec)
+            sys.modules[spec.name] = module
+            added_module = spec.name
+            spec.loader.exec_module(module)
+        else:
+            if not all(part.isidentifier() for part in source.split(".")):
+                raise ValueError("Use workload.py:factory or package.module:factory.")
+            module = import_module(source)
+        factory = getattr(module, attribute, None)
+        if not callable(factory):
+            raise ValueError(f"Workload factory {attribute!r} is missing or not callable.")
+        yield factory
+    finally:
+        sys.path[:] = original_path
+        if added_module is not None:
+            sys.modules.pop(added_module, None)
+
+
+def _preflight_command(args: argparse.Namespace) -> int:
+    try:
+        import torch
+    except ImportError as exc:
+        raise RuntimeError("Install CUDA-enabled PyTorch before running preflight.") from exc
+
+    structured = args.json or args.markdown
+    with redirect_stdout(sys.stderr) if structured else nullcontext():
+        target = torch.device(args.device)
+        if target.type != "cuda" or not torch.cuda.is_available():
+            raise RuntimeError("Preflight requires an available CUDA device.")
+        if target.index is None:
+            target = torch.device("cuda", torch.cuda.current_device())
+        device = str(target)
+        if not args.workload and (args.precision is not None or args.sample_shape is not None):
+            raise ValueError("--precision and --sample-shape describe custom workloads only.")
+        if args.sample_shape and any(size < 1 for size in args.sample_shape):
+            raise ValueError("--sample-shape must contain positive dimensions.")
+        if args.min_throughput is not None and (
+            not isfinite(args.min_throughput) or args.min_throughput <= 0
+        ):
+            raise ValueError("--min-throughput must be a finite positive number.")
+        cap = max(args.batch_sizes) if args.cap is None else args.cap
+        if not args.workload and cap > 512:
+            raise ValueError("The synthetic workload supports batch sizes up to 512.")
+        loader_configs = [
+            LoaderConfig(workers, pin_memory)
+            for workers in args.loader_workers
+            for pin_memory in (False, True)
+        ]
+        settings = dict(
+            cap=cap, headroom=args.headroom, check_steps=args.check_steps, probe_steps=args.probe_steps,
+            warmup_steps=args.warmup_steps, measured_steps=args.measured_steps, repeats=args.repeats,
+            verify_steps=args.verify_steps,
+        )
+        factory_context = _workload_factory(args.workload) if args.workload else nullcontext(_demo_workload)
+        try:
+            with factory_context as factory:
+                workload = factory(device=device)
+                if not isinstance(workload, PreflightWorkload):
+                    raise ValueError("The workload factory must return a PreflightWorkload.")
+                report = run_preflight(workload, args.batch_sizes, loader_configs, device=device, **settings)
+        except Exception as exc:
+            if not args.workload:
+                raise
+            raise RuntimeError(f"Workload {args.workload}: {type(exc).__name__}: {exc}") from exc
+        label = torch.cuda.get_device_name(target)
+        context = None
+        if structured:
+            context = {
+                "workload_id": args.workload_id or ("batchmargin-synthetic-ecg" if not args.workload else None),
+                "gpu": label, "device": device,
+                "os": platform.platform(), "python": platform.python_version(), "pytorch": str(torch.__version__),
+                "backend": "rocm" if torch.version.hip else "cuda",
+                "backend_version": torch.version.hip or torch.version.cuda,
+                "precision": args.precision or ("fp32" if not args.workload else None),
+                "sample_shape": args.sample_shape or ([1, 256] if not args.workload else None),
+                "settings": {**settings, "batch_sizes": args.batch_sizes, "loader_workers": args.loader_workers},
+            }
+
+    return _show_preflight_report(
+        report, label, json_output=args.json, markdown=args.markdown, minimum=args.min_throughput, context=context,
     )
-    best_loader = report.loader.best_config if report.loader else None
-    ok = best_loader is not None
-    if json_output:
+
+
+def _show_preflight_report(
+    report: PreflightReport, device_label: str, *, json_output: bool, markdown: bool = False,
+    minimum: float | None = None, context: dict | None = None,
+) -> int:
+    best = report.loader.best_result if report.loader else None
+    error = report.stop_reason
+    if best is None and not error:
+        error = "No loader configuration completed within the VRAM budget."
+    observed = best.median_samples_per_second if best else None
+    threshold = None
+    if minimum is not None:
+        passed = observed is not None and observed >= minimum
+        threshold = {"minimum_samples_per_second": minimum, "observed_samples_per_second": observed, "passed": passed}
+        if observed is not None and not passed and not error:
+            error = f"Median loader throughput {observed:.3g} samples/s is below the required {minimum:.3g} samples/s."
+    ok = error is None
+    if json_output or markdown:
         payload = asdict(report)
-        payload["one_batch"]["losses"] = [value if isfinite(value) else None for value in report.one_batch.losses]
-        payload["best_loader"] = asdict(best_loader) if best_loader is not None else None
-        error = None if ok else report.stop_reason or "No loader configuration completed within the VRAM budget."
-        _print_json("preflight", ok, payload, error=error)
+        payload["benchmark_context"] = context
+        one_batch = payload["one_batch"]
+        one_batch["losses"] = [value if isfinite(value) else None for value in report.one_batch.losses]
+        one_batch["observed_loss_change"] = report.one_batch.observed_loss_change
+        one_batch["trainable_without_gradients"] = report.one_batch.trainable_without_gradients
+        payload["best_loader"] = asdict(best.config) if best else None
+        payload["loader_diagnosis"] = asdict(report.loader.diagnosis) if report.loader else None
+        if threshold is not None:
+            payload["throughput_check"] = threshold
+        if markdown:
+            print(render_preflight_markdown(_document("preflight", ok, payload, error)))
+        else:
+            _print_json("preflight", ok, payload, error=error)
     else:
-        print(f"BatchMargin preflight | {torch.cuda.get_device_name(target)}")
+        print(f"BatchMargin preflight | {device_label}")
         print(report.summary())
+        if threshold is not None:
+            if threshold["passed"]:
+                print(f"Throughput check passed at {observed:.3g} samples/s (minimum {minimum:.3g}).")
+            else:
+                print(f"Throughput check failed. {error}")
     return 0 if ok else 1
 
 
@@ -133,18 +265,38 @@ def main() -> int:
     demo.add_argument("--device", default="cuda:0")
     demo.add_argument("--cap", type=int, default=32)
     demo.add_argument("--headroom", type=float, default=0.15)
-    preflight = commands.add_parser("preflight", help="Run all four checks on a synthetic workload")
+    preflight = commands.add_parser("preflight", help="Run all four checks on a synthetic or custom workload")
+    preflight.add_argument("workload", nargs="?", help="Python file or importable module and factory, e.g. workload.py:make_workload")
     preflight.add_argument("--device", default="cuda:0")
-    for command in (demo, preflight):
-        command.add_argument("--json", action="store_true", help="Print a versioned JSON report")
+    preflight.add_argument("--batch-sizes", nargs="+", type=int, default=[8, 16, 32, 64], help="candidate batch sizes")
+    preflight.add_argument("--cap", type=int, help="largest batch to probe (default: largest candidate)")
+    preflight.add_argument("--headroom", type=float, default=0.15)
+    preflight.add_argument("--loader-workers", nargs="+", type=int, default=[0], help="worker counts to test with and without pinning")
+    preflight.add_argument("--check-steps", type=int, default=20)
+    preflight.add_argument("--probe-steps", type=int, default=3)
+    preflight.add_argument("--warmup-steps", type=int, default=2)
+    preflight.add_argument("--measured-steps", type=int, default=4)
+    preflight.add_argument("--repeats", type=int, default=3)
+    preflight.add_argument("--verify-steps", type=int, default=0, help="optional fixed-batch memory-growth steps (at least 6)")
+    preflight.add_argument("--min-throughput", type=float, help="required median loader samples per second")
+    preflight.add_argument("--workload-id", help="stable label for the workload and data revision")
+    preflight.add_argument("--precision", help="record the workload precision without changing how it runs")
+    preflight.add_argument("--sample-shape", nargs="+", type=int, help="record input dimensions excluding the batch")
+    formats = preflight.add_mutually_exclusive_group()
+    formats.add_argument("--json", action="store_true", help="Print a versioned JSON report")
+    formats.add_argument("--markdown", action="store_true", help="Print a shareable Markdown report")
+    demo.add_argument("--json", action="store_true", help="Print a versioned JSON report")
     args = parser.parse_args()
     try:
         if args.command == "preflight":
-            return run_preflight_demo(args.device, json_output=args.json)
+            return _preflight_command(args)
         return run_demo(args.device, args.cap, args.headroom, json_output=args.json)
     except (RuntimeError, ValueError) as exc:
         if args.json:
             _print_json(args.command, False, error=str(exc))
+            return 1
+        if getattr(args, "markdown", False):
+            print(render_preflight_markdown(_document(args.command, False, error=str(exc))))
             return 1
         raise SystemExit(str(exc)) from exc
 

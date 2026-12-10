@@ -1,14 +1,18 @@
 from .gradient_audit import GradientAudit, GradientComparison, audit_gradients
 from .shape_plan import ShapeRecommendation, VariableBatchPlan, plan_variable_batches
+from .memory_profile import KnownStorage, MemoryPhase, TrainingMemoryProfile, profile_training_memory
+from .oom_explain import OOMExplanation, explain_oom
 from .oom_replay import OOMReplayReport, ReplayAttempt, ReplayConfig, replay_oom
 from .memory_growth import MemoryGrowthReport, MemorySample, check_memory_growth
-from .dataloader import LoaderConfig, LoaderReport, LoaderResult, LoaderTrial, benchmark_dataloader
+from .dataloader import LoaderConfig, LoaderDiagnosis, LoaderReport, LoaderResult, LoaderTrial, benchmark_dataloader
 from .cuda import Reading, Recommendation, find_batch_size
 from .one_batch import OneBatchReport, OneBatchRun, ParameterCheck, check_one_batch
 
 from .throughput import BatchThroughput, ThroughputReport, ThroughputTrial, benchmark_throughput
 
 from .preflight import PreflightReport, PreflightWorkload, run_preflight
+from .tuning import tune
+from .reporting import render_preflight_markdown
 
 __all__ = [
     "GradientAudit",
@@ -17,6 +21,12 @@ __all__ = [
     "ShapeRecommendation",
     "VariableBatchPlan",
     "plan_variable_batches",
+    "KnownStorage",
+    "MemoryPhase",
+    "TrainingMemoryProfile",
+    "profile_training_memory",
+    "OOMExplanation",
+    "explain_oom",
     "OOMReplayReport",
     "ReplayAttempt",
     "ReplayConfig",
@@ -27,7 +37,10 @@ __all__ = [
     "PreflightReport",
     "PreflightWorkload",
     "run_preflight",
+    "tune",
+    "render_preflight_markdown",
     "LoaderConfig",
+    "LoaderDiagnosis",
     "LoaderReport",
     "LoaderResult",
     "LoaderTrial",

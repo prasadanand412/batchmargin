@@ -3,7 +3,8 @@ from unittest.mock import Mock, patch
 
 from batchmargin import LoaderConfig, OneBatchReport, ParameterCheck, PreflightWorkload, Recommendation, run_preflight
 from batchmargin.cuda import Reading
-from batchmargin.dataloader import LoaderReport
+from batchmargin.dataloader import LoaderReport, LoaderResult, LoaderTrial
+from batchmargin.memory_growth import MemoryGrowthReport
 from batchmargin.search import Probe
 from batchmargin.throughput import BatchThroughput, ThroughputReport, ThroughputTrial
 
@@ -97,6 +98,33 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("1 over budget", report.summary())
         self.assertIn("within the VRAM budget", report.stop_reason)
         loader.assert_not_called()
+
+    def test_optional_verification_can_withdraw_a_recommendation_after_oom(self):
+        workload = PreflightWorkload(Mock(), Mock(), Mock(), Mock())
+        config = LoaderConfig(0)
+        check = OneBatchReport((1.0, 0.1), 2, (), "completed")
+        reading = Reading(16, "verification", Probe("ok", 700, 850), 0.0)
+        memory = Recommendation("cuda:0", 16, 16, 150, (reading,), 0.0)
+        trial = ThroughputTrial(16, 1, "ok", 1.0, 100.0, 700, 850)
+        throughput = ThroughputReport("cuda:0", (BatchThroughput(16, (trial,)),))
+        loader = LoaderReport((LoaderResult(config, (LoaderTrial(trial, .01),)),))
+        with (
+            patch("batchmargin.preflight.check_one_batch", return_value=check),
+            patch("batchmargin.preflight.find_batch_size", return_value=memory),
+            patch("batchmargin.preflight.benchmark_throughput", return_value=throughput),
+            patch("batchmargin.preflight.benchmark_dataloader", return_value=loader),
+            patch("batchmargin.preflight.check_memory_growth") as monitor,
+        ):
+            self.assertIsNone(run_preflight(workload, [16], [config], cap=16).verification)
+            monitor.assert_not_called()
+            for status, expected in (("sustained_growth", 16), ("oom", None)):
+                with self.subTest(status=status):
+                    monitor.return_value = MemoryGrowthReport("cuda:0", (), status)
+                    report = run_preflight(workload, [16], [config], cap=16, verify_steps=6)
+                    self.assertEqual(report.verification.status, status)
+                    self.assertEqual(report.recommended_batch, expected)
+                    if status == "oom":
+                        self.assertIn("OOM at batch 16", report.stop_reason)
 
     def test_skips_benchmarks_when_gradient_check_fails(self):
         workload = PreflightWorkload(Mock(), Mock(), Mock(), Mock())

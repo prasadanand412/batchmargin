@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from batchmargin import LoaderConfig, benchmark_dataloader
+from batchmargin import LoaderConfig, LoaderReport, LoaderResult, LoaderTrial, benchmark_dataloader
 from batchmargin.throughput import BatchThroughput, ThroughputReport, ThroughputTrial
 
 
@@ -11,6 +11,30 @@ def fake_throughput(factory, sizes, *, warmup_steps, measured_steps, **kwargs):
         step()
     trial = ThroughputTrial(sizes[0], 1, "ok", 1.0, 12.0, 10)
     return ThroughputReport("cuda:0", (BatchThroughput(sizes[0], (trial,)),))
+
+
+class LoaderDiagnosisTests(unittest.TestCase):
+    def result(self, workers, rates, waits):
+        trials = tuple(
+            LoaderTrial(ThroughputTrial(16, repeat, "ok", 1.0, rate, 100), wait)
+            for repeat, (rate, wait) in enumerate(zip(rates, waits), start=1)
+        )
+        return LoaderResult(LoaderConfig(workers), trials)
+
+    def test_separated_rates_and_waits_show_loader_improvement(self):
+        slow = self.result(0, [90, 100, 110], [.08, .09, .10])
+        faster = self.result(2, [180, 200, 220], [.02, .03, .04])
+        diagnosis = LoaderReport((slow, faster)).diagnosis
+        self.assertEqual(diagnosis.status, "loader_improvement")
+        self.assertEqual(diagnosis.throughput_gain_fraction, 1.0)
+        self.assertEqual(diagnosis.compared_config, faster.config)
+
+    def test_small_wait_with_overlapping_throughput_is_inconclusive(self):
+        baseline = self.result(0, [90, 100, 110], [.001, .001, .002])
+        alternative = self.result(2, [95, 104, 115], [.001, .001, .001])
+        diagnosis = LoaderReport((baseline, alternative)).diagnosis
+        self.assertEqual(diagnosis.status, "inconclusive")
+        self.assertIsNone(diagnosis.throughput_gain_fraction)
 
 
 class DataLoaderTests(unittest.TestCase):

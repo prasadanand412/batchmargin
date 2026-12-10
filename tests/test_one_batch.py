@@ -32,6 +32,29 @@ class OneBatchTests(unittest.TestCase):
         self.assertLess(report.losses[-1], report.losses[0])
         self.assertEqual(report.missing_from_optimizer, ())
         self.assertTrue(all(item.changed for item in report.parameters))
+        self.assertAlmostEqual(report.observed_loss_change, report.losses[-1] - report.losses[0])
+        self.assertEqual(report.trainable_without_gradients, ())
+
+    def test_flat_loss_and_unused_trainable_branch_are_reported(self):
+        model = nn.ModuleDict({
+            "active": nn.Linear(1, 1),
+            "unused": nn.Linear(1, 1),
+            "frozen": nn.Linear(1, 1).requires_grad_(False),
+        })
+        batch = torch.ones(4, 1)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0)
+        report = check_one_batch(
+            lambda: OneBatchRun(model, optimizer, lambda: model["active"](batch).square().mean()),
+            steps=3,
+        )
+        self.assertEqual(report.stop_reason, "completed")
+        self.assertEqual(report.observed_loss_change, 0.0)
+        self.assertEqual(report.trainable_without_gradients, ("unused.weight", "unused.bias"))
+        self.assertEqual(report.missing_from_optimizer, ())
+
+    def test_one_observation_has_no_loss_change(self):
+        report = check_one_batch(self.make_run, steps=1)
+        self.assertIsNone(report.observed_loss_change)
 
     def test_omitted_parameter_is_found_even_when_model_learns(self):
         report = check_one_batch(lambda: self.make_run(omit_first=True), steps=12)
@@ -54,6 +77,8 @@ class OneBatchTests(unittest.TestCase):
         report = check_one_batch(lambda: OneBatchRun(run.model, run.optimizer, lambda: independent_loss))
         self.assertEqual(report.stop_reason, "no_parameter_gradients")
         self.assertEqual(report.steps_completed, 0)
+        self.assertIsNone(report.observed_loss_change)
+        self.assertEqual(report.trainable_without_gradients, ())
 
     def test_non_finite_gradient_is_reported_before_update(self):
         run = self.make_run()

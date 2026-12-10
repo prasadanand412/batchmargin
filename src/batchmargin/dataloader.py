@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from statistics import median
 from time import perf_counter
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Literal
 
 from .throughput import ThroughputTrial, benchmark_throughput
 
@@ -41,18 +41,56 @@ class LoaderResult:
 
 
 @dataclass(frozen=True)
+class LoaderDiagnosis:
+    status: Literal["loader_improvement", "inconclusive"]
+    baseline_config: LoaderConfig | None = None
+    compared_config: LoaderConfig | None = None
+    throughput_gain_fraction: float | None = None
+
+
+@dataclass(frozen=True)
 class LoaderReport:
     configurations: tuple[LoaderResult, ...]
 
     @property
-    def best_config(self) -> LoaderConfig | None:
+    def best_result(self) -> LoaderResult | None:
         eligible = [
             result for result in self.configurations
-            if all(item.throughput.status == "ok" for item in result.trials)
+            if result.trials and all(item.throughput.status == "ok" for item in result.trials)
+            and result.median_samples_per_second is not None
         ]
-        if not eligible:
-            return None
-        return max(eligible, key=lambda item: item.median_samples_per_second).config
+        return max(eligible, key=lambda item: item.median_samples_per_second, default=None)
+
+    @property
+    def best_config(self) -> LoaderConfig | None:
+        result = self.best_result
+        return result.config if result else None
+
+    @property
+    def diagnosis(self) -> LoaderDiagnosis:
+        """Compare the first loader setting with the best fully verified one."""
+        best = self.best_result
+        if not self.configurations or best is None:
+            return LoaderDiagnosis("inconclusive")
+        baseline = self.configurations[0]
+        inherited = (baseline.config, best.config)
+        if best is baseline or min(len(best.trials), len(baseline.trials)) < 2:
+            return LoaderDiagnosis("inconclusive", *inherited)
+        for result in (baseline, best):
+            if any(
+                trial.throughput.status != "ok" or trial.throughput.samples_per_second is None
+                or trial.mean_batch_wait_seconds is None
+                for trial in result.trials
+            ):
+                return LoaderDiagnosis("inconclusive", *inherited)
+        baseline_rates = [item.throughput.samples_per_second for item in baseline.trials]
+        best_rates = [item.throughput.samples_per_second for item in best.trials]
+        baseline_waits = [item.mean_batch_wait_seconds for item in baseline.trials]
+        best_waits = [item.mean_batch_wait_seconds for item in best.trials]
+        if min(best_rates) > max(baseline_rates) and max(best_waits) < min(baseline_waits):
+            gain = median(best_rates) / median(baseline_rates) - 1
+            return LoaderDiagnosis("loader_improvement", *inherited, gain)
+        return LoaderDiagnosis("inconclusive", *inherited)
 
 
 def benchmark_dataloader(

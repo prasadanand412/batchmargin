@@ -20,6 +20,30 @@ class CLITests(unittest.TestCase):
                 code = main()
         return code, json.loads(output.getvalue())
 
+    def test_compare_regression_exit_keeps_the_comparison_in_json(self):
+        def document(rate):
+            return {
+                "schema_version": 1, "command": "preflight", "ok": True, "report": {
+                    "benchmark_context": {
+                        "workload_id": "ci", "precision": "fp32", "sample_shape": [4], "settings": {"repeats": 2},
+                    },
+                    "throughput": {"batches": [{
+                        "batch_size": 8,
+                        "trials": [{"status": "ok", "samples_per_second": rate + offset} for offset in (0, 1)],
+                    }]},
+                },
+            }
+
+        with tempfile.TemporaryDirectory() as folder:
+            baseline, candidate = (Path(folder) / name for name in ("baseline.json", "candidate.json"))
+            baseline.write_text(json.dumps(document(100)), encoding="utf-8")
+            candidate.write_text(json.dumps(document(90)), encoding="utf-8")
+            advisory, _ = self.run_json("compare", str(baseline), str(candidate))
+            gated, failure = self.run_json("compare", str(baseline), str(candidate), "--max-regression", ".05")
+        self.assertEqual((advisory, gated), (0, 1))
+        self.assertFalse(failure["ok"])
+        self.assertEqual(failure["report"]["regression_check"]["failures"][0]["batch_size"], 8)
+
     def test_demo_json_includes_raw_readings(self):
         reading = Reading(16, "verification", Probe("ok", 800, 900, 600), 0.1)
         report = Recommendation("cuda:0", 16, 16, 100, (reading,), 0.1)

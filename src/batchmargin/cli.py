@@ -276,20 +276,33 @@ def _compare_command(args: argparse.Namespace) -> int:
         reports = [json.loads(path.read_text(encoding="utf-8-sig")) for path in (args.baseline, args.candidate)]
     except OSError as exc:
         raise ValueError(f"Could not read a report: {exc}") from exc
-    comparison = compare_preflight_reports(*reports)
+    comparison = compare_preflight_reports(*reports, max_regression=args.max_regression)
+    gate = comparison.get("regression_check")
+    error = None
+    if gate is not None and not gate["passed"]:
+        error = (
+            f"{len(gate['failures'])} comparison rows exceeded the {args.max_regression:.1%} regression limit."
+            if gate["assessed_rows"] else "The regression gate needs at least two trials per report in a matching row."
+        )
     if args.json:
-        _print_json("compare", True, comparison)
-        return 0
+        _print_json("compare", error is None, comparison, error)
+        return int(error is not None)
 
     before, after = (comparison[key] for key in ("baseline_context", "candidate_context"))
     print(f"Baseline: {before.get('gpu')} | PyTorch {before.get('pytorch')}")
     print(f"Candidate: {after.get('gpu')} | PyTorch {after.get('pytorch')}")
     print(f"Workload: {before['workload_id']}")
+    for key, values in comparison["environment_differences"].items():
+        print(f"Environment differs ({key}): {values['baseline']} -> {values['candidate']}")
 
     def show(label, row):
+        old_min, old_max = row["baseline_range"]
+        new_min, new_max = row["candidate_range"]
+        signal = row["signal"].replace("_", " ")
         print(
             f"{label}: {row['baseline_samples_per_second']:.1f} to "
-            f"{row['candidate_samples_per_second']:.1f} samples/s ({row['relative_change']:+.1%})"
+            f"{row['candidate_samples_per_second']:.1f} samples/s ({row['relative_change']:+.1%}) "
+            f"| trial ranges {old_min:.1f}-{old_max:.1f} to {new_min:.1f}-{new_max:.1f} | {signal}"
         )
 
     for row in comparison["batches"]:
@@ -299,7 +312,9 @@ def _compare_command(args: argparse.Namespace) -> int:
         for row in comparison["loaders"]:
             config = row["config"]
             show(f"  {config['num_workers']} workers, pin_memory={config['pin_memory']}", row)
-    return 0
+    if gate is not None:
+        print(error or f"Regression gate passed ({gate['assessed_rows']} rows assessed).")
+    return int(error is not None)
 
 
 def main() -> int:
@@ -335,6 +350,7 @@ def main() -> int:
     compare = commands.add_parser("compare", help="Compare compatible preflight JSON reports")
     compare.add_argument("baseline", type=Path)
     compare.add_argument("candidate", type=Path)
+    compare.add_argument("--max-regression", type=float, help="maximum relative regression after accounting for trial ranges (0.05 means 5%%)")
     compare.add_argument("--json", action="store_true", help="Print a versioned JSON report")
     args = parser.parse_args()
     try:

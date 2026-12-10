@@ -74,3 +74,11 @@ class TuneTests(unittest.TestCase):
         dataset = TensorDataset(torch.ones(4, 1), torch.zeros(4, 1))
         with self.assertRaisesRegex(ValueError, "enough examples"):
             tune(lambda: None, dataset, nn.functional.mse_loss, batch_sizes=[8], check_batch_size=2)
+
+    def test_rejects_short_loader_before_starting_preflight(self):
+        dataset = TensorDataset(torch.ones(23, 1), torch.zeros(23, 1))
+        with patch("batchmargin.tuning.run_preflight") as preflight:
+            with self.assertRaisesRegex(ValueError, "needs 24 for full DataLoader trials"):
+                tune(lambda: None, dataset, nn.functional.mse_loss, batch_sizes=[8], check_batch_size=2,
+                     warmup_steps=1, measured_steps=2)
+        preflight.assert_not_called()

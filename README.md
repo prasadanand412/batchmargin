@@ -4,7 +4,7 @@ BatchMargin is a Python library for checking and tuning PyTorch training on a si
 
 ## Quickstart
 
-The custom-workload CLI, `tune()`, memory diagnostics, and Markdown reports are available from v0.5.0. Report comparison and optional strict CI warnings are available from v0.6.0.
+The custom-workload CLI, `tune()`, memory diagnostics, and Markdown reports are available from v0.5.0. Report comparison and optional strict CI warnings are available from v0.6.0. Version 0.7.0 adds [decoded image caching](#cache-decoded-images-and-augment-them-online), [CUDA batch prefetching](#overlap-batch-transfers-with-training), and a [noise-aware CI regression gate](#share-and-compare-reports).
 
 Use Python 3.10 or newer in an environment with [CUDA-enabled PyTorch](https://pytorch.org/get-started/locally/). Install BatchMargin from PyPI and run the preflight.
 
@@ -56,9 +56,12 @@ Compare two successful reports with matching workload IDs, precision labels, inp
 ```console
 batchmargin compare baseline.json candidate.json
 batchmargin compare baseline.json candidate.json --json
+batchmargin compare baseline.json candidate.json --max-regression 0.05 --json
 ```
 
-The comparison uses medians from configurations that fit in every trial. Loader rates are compared at a common selected batch size. The reports can come from different GPUs, operating systems, or PyTorch builds.
+The comparison shows medians and observed ranges for configurations that fit in every trial. Loader rates are compared at a common selected batch size. Known environment differences are listed in the output, so you can compare results across GPUs, operating systems, or PyTorch builds.
+
+Use `--max-regression 0.05` to exit with status 1 if the candidate's fastest trial is more than 5% slower than the baseline's slowest trial in any compared batch or loader setting. Overlapping ranges are inconclusive. The gate needs at least one matching setting with two or more trials per report. Use a consistent environment and enough repeats for CI. JSON output retains the comparison on failure.
 
 ## Which tool fits your workflow?
 
@@ -98,11 +101,73 @@ report = tune(make_state, train_dataset, cross_entropy, batch_sizes=[8, 16, 32])
 print(report.summary())
 ```
 
-`make_state()` creates a fresh model on the selected device and its optimizer for each trial. `tune()` moves input and target tensors to that device. It uses the first examples for fixed-batch probes, so put representative samples early in the dataset. Supply enough examples for full loader batches through warmup and measurement, or lower the cap or step counts. The CLI and `tune()` default to three warmup and ten measured steps. For a quicker screening pass, use one or two warmup steps and four measured steps.
+`make_state()` creates a fresh model on the selected device and its optimizer for each trial. `tune()` moves input and target tensors to that device. It uses the first examples for fixed-batch probes. For variable-length data, a custom workload can choose representative worst-case examples in its `make_batch` callback. The dataset needs enough examples for full loader batches at the largest candidate through warmup and measurement. Reduce candidate sizes or timing steps for a short dataset. The CLI and `tune()` default to three warmup and ten measured steps. For a quicker screening pass, use one or two warmup steps and four measured steps.
 
 For dict or multi-input batches, pass `batch_loss(model, batch)` instead of `loss_fn` and supply a `collate_fn` if needed. Your batch loss handles device transfer and can enter autocast. Pass `train_step(model, optimizer, batch)` to run custom updates in the memory and throughput trials, including AMP. The one-batch check uses the loss and a standard optimizer update.
 
 Loader diagnosis compares the first tested configuration with the fastest eligible one. It reports an improvement when at least two trials per setting show separated throughput ranges and consistently lower host wait. Otherwise it reports an inconclusive result. The measurements can overlap GPU work, and the advisory does not assign a transfer or GPU bottleneck.
+
+### Overlap batch transfers with training
+
+`prefetch_to_device()` is an opt-in CUDA batch iterator. Use a DataLoader with `pin_memory=True` and move the model to the same device.
+
+```python
+from batchmargin import prefetch_to_device
+
+for inputs, targets in prefetch_to_device(train_loader, "cuda:0"):
+    optimizer.zero_grad(set_to_none=True)
+    loss = loss_fn(model(inputs), targets)
+    loss.backward()
+    optimizer.step()
+```
+
+The iterator preserves batch order and stages at most one extra batch on a separate CUDA stream. It supports tensor batches nested in dictionaries, lists, tuples and named tuples. Keep pinned source tensors immutable during the copy, and enqueue the work for each yielded batch on the current CUDA stream before advancing the iterator. Compare throughput and peak VRAM against your pinned loader with non-blocking transfers to see whether the overlap helps on your workload.
+
+### Cache decoded images and augment them online
+
+Install the image extra with `python -m pip install "batchmargin[images]>=0.7.0"` or use `python -m pip install -e ".[images]"` from the checkout. `DecodedImageCache` decodes images once into a shared CPU pixel buffer. Set `max_bytes` in bytes. Images that do not fit are decoded from the source on demand. A zero budget runs the same pipeline with caching off.
+
+```python
+from batchmargin import DecodedImageCache
+from torch.utils.data import DataLoader, Dataset
+from torchvision import datasets, transforms
+
+
+class TrainingImages(Dataset):
+    def __init__(self, cache, targets, augment):
+        self.cache = cache
+        self.targets = targets
+        self.augment = augment
+
+    def __len__(self):
+        return len(self.cache)
+
+    def __getitem__(self, index):
+        return self.augment(self.cache[index]), self.targets[index]
+
+
+if __name__ == "__main__":
+    folder = datasets.ImageFolder("data/train")
+    paths, targets = zip(*folder.samples)
+    augment = transforms.Compose([
+        transforms.RandomResizedCrop(224),
+        transforms.RandomHorizontalFlip(),
+        transforms.ToTensor(),
+    ])
+    with DecodedImageCache(paths, max_bytes=512 * 2**20, mode="RGB") as cache:
+        print(f"{cache.cached_images}/{len(cache)} cached, {cache.cached_bytes / 2**20:.1f} MiB")
+        train_loader = DataLoader(
+            TrainingImages(cache, targets, augment), batch_size=16,
+            num_workers=2, shuffle=True, pin_memory=True,
+        )
+        for images, labels in train_loader:
+            # Run your training step here.
+            pass
+```
+
+Keep the cache open until DataLoader workers finish. With `persistent_workers=True`, release the loader and any live iterators before leaving the context. Use importable Dataset classes and openers when using spawned workers. For sources such as ZIP members, pass a picklable `open_image` callback that receives a source and returns a PIL image.
+
+The budget covers the shared decoded pixel buffer. Loader queues, temporary decode buffers, and images returned to transforms use additional RAM. Images use their original dimensions and the requested color mode. The cache returns pixels without file metadata. Images are selected in input order when they fit, and Linux shared-memory availability can lower the effective budget.
 
 ## Run your workload from the CLI
 
@@ -221,6 +286,24 @@ On one Windows laptop with an **NVIDIA RTX 5060 Laptop GPU**, both search method
 These measurements came from the original notebook 07 run on PyTorch `2.12.0.dev20260408+cu128` (CUDA 12.8). The speedups were 3.0× to 4.0× in three configurations. In the encoder-decoder BF16 case, the 20.1× result included two especially expensive over-budget baseline probes at batches 128 and 96.
 
 To reproduce, download `training_data.zip` from the [DENTEX release](https://zenodo.org/records/7812323). Extract the PNGs inside `training_data/quadrant-enumeration-disease/xrays/` directly into `data/dentex-train-full/`. Install NumPy, Pillow, and a Jupyter environment in the same Python environment. Open [notebook 07](07-dentex-doubling-comparison.ipynb) from the repo root and run all cells. Its CSVs appear under `results/`. [Notebook 17](17-dentex-shape-planner.ipynb) uses 48 of these images to verify batch sizes at three resolutions.
+
+### DENTEX decoded image cache
+
+On Windows 11 with an RTX 5060 Laptop GPU and PyTorch `2.12.0.dev20260408+cu128`, we trained a 1.17M-parameter CNN on 50 real [DENTEX validation](https://zenodo.org/records/7812323) PNGs using synthetic labels for timing. Each mode used 256 × 256 inputs, FP32 with TF32 off, batches of eight, and two persistent DataLoader workers. Crop, flip, and brightness augmentation ran online for every mode. GPU prefetching was off, with pinned memory and non-blocking CUDA copies enabled. Each steady-state figure uses four trials, with three warmup and eight timed steps per trial.
+
+| Cache | Limit or matched selection | Images cached | Cache storage | Median images/s | Trial range (images/s) | Mean loader wait per batch |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BatchMargin | 0 MiB | 0/50 | 0 MiB | 23.6 | 20.4–36.3 | 310.5 ms |
+| BatchMargin | 32 MiB | 9/50 | 31.59 MiB RAM | 23.1 | 21.7–35.9 | 305.0 ms |
+| BatchMargin | 256 MiB | 50/50 | 180.23 MiB RAM | 188.4 | 174.7–197.6 | 11.7 ms |
+| MONAI 1.6.2 | 32 MiB | 9/50 | 31.59 MiB RAM | 21.9 | 21.0–23.1 | 346.5 ms |
+| MONAI 1.6.2 | 256 MiB | 50/50 | 180.23 MiB RAM | 185.8 | 179.4–197.3 | 3.6 ms |
+| Joblib 1.6.0 | 32 MiB | 9/50 | 31.59 MiB disk | 22.4 | 21.3–35.3 | 312.0 ms |
+| Joblib 1.6.0 | 256 MiB | 50/50 | 180.25 MiB disk | 187.7 | 179.5–193.1 | 18.9 ms |
+
+The full BatchMargin cache took 6.1 seconds to build and raised steady-state throughput 8.0×. The partial cache had overlapping throughput ranges with the uncached baseline. MONAI cached the same selected images as shared CPU tensors. Joblib memory-mapped those images from disk, with OS page-cache residency outside the storage measurement. All three full-cache trial ranges overlapped. Cache storage excludes temporary buffers, DataLoader queues, and the rest of the training process. Augmented pixels matched across modes on eight checked sample indices.
+
+In a separate uncached DENTEX prefetch benchmark with the same model and loader settings, median throughput was 20.44 images/s with GPU prefetch off and 20.80 images/s with it on. The trial ranges overlapped. A follow-up profile measured 63–64 ms per image for PNG decoding and less than 0.6 ms per batch for GPU transfer.
 
 ### Real-model loader comparison
 

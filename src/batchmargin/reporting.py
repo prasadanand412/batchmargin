@@ -87,8 +87,18 @@ def render_preflight_markdown(document: Mapping) -> str:
     return "\n".join(lines)
 
 
-def compare_preflight_reports(baseline: Mapping, candidate: Mapping) -> dict:
-    """Compare fully verified rates for an identical workload and trial protocol."""
+def compare_preflight_reports(
+    baseline: Mapping, candidate: Mapping, *, max_regression: float | None = None,
+) -> dict:
+    """Compare verified rates and optionally gate on separated trial ranges.
+
+    max_regression is a fraction of the baseline minimum (0.05 means 5%).
+    At least two trials per report are needed to assess a row for the gate.
+    """
+    if max_regression is not None and (
+        type(max_regression) not in (int, float) or not 0 <= max_regression <= 1
+    ):
+        raise ValueError("max_regression must be between 0 and 1.")
     reports = []
     contexts = []
     for document in (baseline, candidate):
@@ -117,7 +127,7 @@ def compare_preflight_reports(baseline: Mapping, candidate: Mapping) -> dict:
         raise ValueError("Both reports must include a settings object.")
     expected_repeats = first["settings"].get("repeats")
 
-    def rate(trials):
+    def trial_rates(trials):
         if type(expected_repeats) is int and len(trials) != expected_repeats:
             return None
         values = []
@@ -126,7 +136,7 @@ def compare_preflight_reports(baseline: Mapping, candidate: Mapping) -> dict:
             if trial["status"] != "ok" or type(value) not in (int, float) or not isfinite(value) or value <= 0:
                 return None
             values.append(value)
-        return median(values) if values else None
+        return values or None
 
     def changes(before_rows, after_rows, key, get_trials):
         old_rows = {key(row): row for row in before_rows}
@@ -135,13 +145,27 @@ def compare_preflight_reports(baseline: Mapping, candidate: Mapping) -> dict:
             identity = key(row)
             if identity not in old_rows:
                 continue
-            old = rate(get_trials(old_rows[identity]))
-            new = rate(get_trials(row))
+            old = trial_rates(get_trials(old_rows[identity]))
+            new = trial_rates(get_trials(row))
             if old is not None and new is not None:
+                old_median, new_median = median(old), median(new)
+                lower, upper = min(old), max(new)
+                if min(len(old), len(new)) < 2:
+                    signal = "insufficient_repeats"
+                elif upper < lower:
+                    signal = "slower"
+                elif min(new) > max(old):
+                    signal = "faster"
+                else:
+                    signal = "overlapping_ranges"
                 rows.append((row, {
-                    "baseline_samples_per_second": old,
-                    "candidate_samples_per_second": new,
-                    "relative_change": new / old - 1,
+                    "baseline_samples_per_second": old_median,
+                    "candidate_samples_per_second": new_median,
+                    "relative_change": new_median / old_median - 1,
+                    "baseline_range": [lower, max(old)],
+                    "candidate_range": [min(new), upper],
+                    "signal": signal,
+                    "minimum_relative_regression": (lower - upper) / lower if signal == "slower" else None,
                 }))
         return rows
 
@@ -171,7 +195,27 @@ def compare_preflight_reports(baseline: Mapping, candidate: Mapping) -> dict:
         raise ValueError("A report is missing valid throughput or loader results.") from exc
     if not batches and not loaders:
         raise ValueError("The reports have no matching fully verified throughput trials.")
-    return {
+    environment_differences = {
+        key: {"baseline": first.get(key), "candidate": second.get(key)}
+        for key in ("gpu", "device", "os", "python", "pytorch", "backend", "backend_version", "driver_version")
+        if first.get(key) != second.get(key)
+    }
+    result = {
         "baseline_context": dict(first), "candidate_context": dict(second),
+        "environment_differences": environment_differences,
         "batches": batches, "loaders": loaders, "loader_batch": loader_batch if loaders else None,
     }
+    if max_regression is not None:
+        assessed = [row for row in batches + loaders if row["signal"] != "insufficient_repeats"]
+        failures = []
+        for row in assessed:
+            regression = row["minimum_relative_regression"]
+            if regression is not None and regression > max_regression:
+                failures.append(row)
+        result["regression_check"] = {
+            "max_regression": max_regression,
+            "assessed_rows": len(assessed),
+            "failures": failures,
+            "passed": bool(assessed) and not failures,
+        }
+    return result

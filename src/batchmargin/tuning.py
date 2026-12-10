@@ -59,6 +59,13 @@ def tune(
     limit = max(sizes) if cap is None else cap
     if not 1 <= check_batch_size <= length or not 1 <= limit <= length:
         raise ValueError("The dataset must contain enough examples for check_batch_size and cap.")
+    largest_candidate = max(sizes)
+    required_examples = largest_candidate * (warmup_steps + measured_steps)
+    if length < required_examples:
+        raise ValueError(
+            f"The dataset has {length} examples but needs {required_examples} for full DataLoader "
+            f"trials at batch size {largest_candidate}. Reduce candidate sizes or timing steps."
+        )
 
     collate = default_collate if collate_fn is None else collate_fn
 
@@ -72,8 +79,6 @@ def tune(
         return loss_fn(model(inputs.to(device, non_blocking=True)), targets.to(device, non_blocking=True))
 
     def make_loader(size, config):
-        if length // size < warmup_steps + measured_steps:
-            raise ValueError("The dataset is too short for full loader trials at this batch size.")
         return DataLoader(
             dataset, batch_size=size, num_workers=config.num_workers,
             pin_memory=config.pin_memory, drop_last=True, collate_fn=collate,

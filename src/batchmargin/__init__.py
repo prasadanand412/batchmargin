@@ -5,6 +5,8 @@ from .oom_explain import OOMExplanation, explain_oom
 from .oom_replay import OOMReplayReport, ReplayAttempt, ReplayConfig, replay_oom
 from .memory_growth import MemoryGrowthReport, MemorySample, check_memory_growth
 from .dataloader import LoaderConfig, LoaderDiagnosis, LoaderReport, LoaderResult, LoaderTrial, benchmark_dataloader
+from .prefetch import prefetch_to_device
+from .image_cache import DecodedImageCache
 from .cuda import Reading, Recommendation, find_batch_size
 from .one_batch import OneBatchReport, OneBatchRun, ParameterCheck, check_one_batch
 
@@ -46,6 +48,8 @@ __all__ = [
     "LoaderResult",
     "LoaderTrial",
     "benchmark_dataloader",
+    "prefetch_to_device",
+    "DecodedImageCache",
     "BatchThroughput",
     "ThroughputReport",
     "ThroughputTrial",

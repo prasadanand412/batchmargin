@@ -40,6 +40,9 @@ class DecodedImageCache(Generic[_Source]):
     before exiting. Images that do not fit are decoded on access. Each read
     returns an independent image, so transforms belong after the cache lookup.
 
+    Set max_size to bound the decoded dimensions before caching and on a miss.
+    The resize preserves aspect ratio and leaves smaller images at their size.
+
     The default opener is Pillow's Image.open. A custom opener takes a source
     and returns a PIL image. The cache closes that image after use. When using
     spawned workers, the sources and opener must be picklable.
@@ -52,15 +55,22 @@ class DecodedImageCache(Generic[_Source]):
         max_bytes: int,
         mode: Literal["L", "RGB", "RGBA"] = "RGB",
         open_image: Callable[[_Source], Image] | None = None,
+        max_size: tuple[int, int] | None = None,
     ) -> None:
         if type(max_bytes) is not int or max_bytes < 0:
             raise ValueError("max_bytes must be a nonnegative integer.")
         if mode not in _BYTES_PER_PIXEL:
             raise ValueError("mode must be L, RGB, or RGBA.")
+        if max_size is not None and (
+            not isinstance(max_size, tuple) or len(max_size) != 2
+            or any(type(dimension) is not int or dimension < 1 for dimension in max_size)
+        ):
+            raise ValueError("max_size must be a (width, height) tuple of positive integers.")
         self._sources = tuple(sources)
         self._budget = max_bytes
         self._mode = mode
         self._opener = open_image
+        self._max_size = max_size
         self._entries: dict[int, _Entry] = {}
         self._memory: SharedMemory | None = None
         self._name: str | None = None
@@ -82,6 +92,26 @@ class DecodedImageCache(Generic[_Source]):
         opener = self._opener if self._opener is not None else _pillow().open
         return opener(source)
 
+    def _target_size(self, size: tuple[int, int]) -> tuple[int, int]:
+        if self._max_size is None:
+            return size
+        width, height = size
+        max_width, max_height = self._max_size
+        if width <= max_width and height <= max_height:
+            return size
+        if width * max_height >= height * max_width:
+            return max_width, max(1, round(height * max_width / width))
+        return max(1, round(width * max_height / height)), max_height
+
+    def _decode(self, source: _Source) -> Image:
+        with self._open(source) as original:
+            decoded = original.convert(self._mode)
+        size = self._target_size(decoded.size)
+        if size != decoded.size:
+            decoded = decoded.resize(size)
+        decoded.info.clear()
+        return decoded
+
     def __enter__(self) -> DecodedImageCache[_Source]:
         if self._owner_pid is not None:
             raise RuntimeError("The decoded image cache is already open.")
@@ -100,7 +130,7 @@ class DecodedImageCache(Generic[_Source]):
             if remaining < bytes_per_pixel:
                 break
             with self._open(source) as image:
-                width, height = image.size
+                width, height = self._target_size(image.size)
             length = width * height * bytes_per_pixel
             if 0 < length <= remaining:
                 entries[index] = _Entry(offset, length, (width, height))
@@ -110,10 +140,10 @@ class DecodedImageCache(Generic[_Source]):
         try:
             if memory is not None:
                 for index, entry in entries.items():
-                    with self._open(self._sources[index]) as image:
+                    with self._decode(self._sources[index]) as image:
                         if image.size != entry.size:
                             raise ValueError(f"Image at index {index} changed dimensions during cache setup.")
-                        pixels = image.convert(self._mode).tobytes()
+                        pixels = image.tobytes()
                     memory.buf[entry.offset:entry.offset + entry.length] = pixels
         except BaseException:
             if memory is not None:
@@ -142,10 +172,7 @@ class DecodedImageCache(Generic[_Source]):
         source = self._sources[index]
         entry = self._entries.get(index % len(self))
         if entry is None:
-            with self._open(source) as image:
-                decoded = image.convert(self._mode)
-            decoded.info.clear()
-            return decoded
+            return self._decode(source)
         if self._memory is None:
             self._memory = SharedMemory(name=self._name)
         pixels = self._memory.buf[entry.offset:entry.offset + entry.length].tobytes()

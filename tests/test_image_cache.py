@@ -57,6 +57,25 @@ class DecodedImageCacheTests(unittest.TestCase):
             self.assertEqual((cache.cached_images, cache.cached_bytes), (0, 0))
             self.assertEqual(pixel_values(cache), [10, 11, 12, 13])
 
+    def test_resize_counts_output_bytes_and_matches_fallback(self):
+        for path, size in zip(self.paths, ((8, 4), (2, 7), (1, 1), (1, 20)), strict=True):
+            image = Image.new("L", size)
+            image.putdata([pixel % 256 for pixel in range(size[0] * size[1])])
+            image.save(path)
+        options = {"mode": "L", "max_size": (4, 4)}
+        with DecodedImageCache(self.paths, max_bytes=13, **options) as cache:
+            self.assertEqual((cache.cached_images, cache.cached_bytes), (3, 13))
+            with DecodedImageCache(self.paths, max_bytes=0, **options) as uncached:
+                for index, size in enumerate(((4, 2), (1, 4), (1, 1), (1, 4))):
+                    with self.subTest(index=index):
+                        self.assertEqual(cache[index].size, size)
+                        self.assertEqual(cache[index].tobytes(), uncached[index].tobytes())
+
+    def test_rejects_invalid_resize_bounds(self):
+        for size in ((0, 8), (8,), (8, True)):
+            with self.subTest(size=size), self.assertRaisesRegex(ValueError, "max_size"):
+                DecodedImageCache(self.paths, max_bytes=0, max_size=size)
+
     def test_spawned_dataloader_workers_read_shared_entries(self):
         with DecodedImageCache(self.paths, max_bytes=74, mode="L") as cache:
             # Remove a cached file before spawning. Its pixels must come from

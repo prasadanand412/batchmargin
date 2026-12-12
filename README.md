@@ -123,6 +123,8 @@ for inputs, targets in prefetch_to_device(train_loader, "cuda:0"):
 
 The iterator preserves batch order and stages at most one extra batch on a separate CUDA stream. It supports tensor batches nested in dictionaries, lists, tuples and named tuples. Keep pinned source tensors immutable during the copy, and enqueue the work for each yielded batch on the current CUDA stream before advancing the iterator. Compare throughput and peak VRAM against your pinned loader with non-blocking transfers to see whether the overlap helps on your workload.
 
+To try reusable GPU buffers, pass `reuse_buffers=True`. Matching contiguous tensors without gradients rotate through two GPU slots. A smaller final batch or a change in shape or dtype gets a matching allocation. The yielded tensors are temporary. Complete their forward and backward work on the consumer stream before advancing, and clone any input or view you want to retain for later.
+
 ### Cache decoded images and augment them online
 
 Install the image extra with `python -m pip install "batchmargin[images]>=0.7.0"` or use `python -m pip install -e ".[images]"` from the checkout. `DecodedImageCache` decodes images once into a shared CPU pixel buffer. Set `max_bytes` in bytes. Images that do not fit are decoded from the source on demand. A zero budget runs the same pipeline with caching off.
@@ -168,6 +170,8 @@ if __name__ == "__main__":
 Keep the cache open until DataLoader workers finish. With `persistent_workers=True`, release the loader and any live iterators before leaving the context. Use importable Dataset classes and openers when using spawned workers. For sources such as ZIP members, pass a picklable `open_image` callback that receives a source and returns a PIL image.
 
 The budget covers the shared decoded pixel buffer. Loader queues, temporary decode buffers, and images returned to transforms use additional RAM. Images use their original dimensions and the requested color mode. The cache returns pixels without file metadata. Images are selected in input order when they fit, and Linux shared-memory availability can lower the effective budget.
+
+For a smaller cache, pass `max_size=(width, height)` to downsize images before caching. This keeps their aspect ratio and leaves smaller images alone. The same resize also runs when an image misses the cache or when `max_bytes=0`. Keep random augmentation in your Dataset. Resizing changes the pixels available to your model, so validate model quality at the chosen size.
 
 ## Run your workload from the CLI
 
@@ -219,6 +223,108 @@ batchmargin preflight my_workload.py:make_workload --batch-sizes 8 16 32 64 --js
 The CLI also accepts an importable reference such as `my_project.workloads:make_workload`. It executes Python from that reference, so use files or modules you trust. In JSON mode, Python prints from the workload are redirected to stderr. Send subprocess and worker logs to stderr as well.
 
 Preflight starts with zero DataLoader workers so file-based workloads and notebooks can run without multiprocessing setup. Use `--loader-workers 0 1 2` to test each worker count with and without pinned memory. On Windows, use importable dataset and collate definitions when enabling workers. Use `--cap` to set the upper bound on the memory search and `--headroom` to reserve a fraction of available VRAM. See `batchmargin preflight --help` for repeat and step counts. Batch and loader factories must support the requested sizes and provide full batches for both warmup and measurement.
+
+## Batch inputs by shape
+
+Use `ShapeBatchSampler(bucket_shapes, plan)` with a `VariableBatchPlan` from `plan_variable_batches()`. Supply one planned padded shape per dataset item, such as `(3, 256, 256)` for an image. The sampler groups items with the same assigned shape and uses that shape's verified batch limit. It keeps short final batches by default.
+
+```python
+from batchmargin import ShapeBatchSampler
+from torch.utils.data import DataLoader
+
+sampler = ShapeBatchSampler(bucket_shapes, plan, seed=42)
+loader = DataLoader(dataset, batch_sampler=sampler, collate_fn=pad_to_bucket)
+for epoch in range(epochs):
+    sampler.set_epoch(epoch)
+    for batch in loader:
+        train_step(batch)
+```
+
+Have your collator pad to the assigned shape, and reverify the plan when the model, precision, or input shapes change. Check peak VRAM over a full epoch, including short tails. A smaller batch can select a CUDA kernel with a larger workspace than the verified batch. Variable batches can also change the number of optimizer updates and how examples are weighted.
+
+### Verify and mask short batch tails
+
+Pass `sampler.short_tails` to `verify_tail_padding()`. Your probe receives a `ReplayConfig` with the proposed padded shape and the real row count. It should run representative training steps with fresh model and optimizer state and set dummy class targets to `-100`. The verifier tries row counts in increasing order and keeps the first size that fits on every repeat. It compares isolated peaks against a fresh full-batch measurement. Pass `budget_bytes` to add an explicit reserved-memory ceiling.
+
+```python
+from functools import partial
+from batchmargin import verify_tail_padding
+
+
+def collate_verified(samples, padding):
+    inputs, targets = pad_to_bucket(samples)
+    return padding.pad_batch(inputs, targets)
+
+
+padding = verify_tail_padding(plan, probe, sampler.short_tails, device="cuda:0")
+loader = DataLoader(
+    dataset, batch_sampler=sampler, collate_fn=partial(collate_verified, padding=padding),
+)
+for images, targets in loader:
+    optimizer.zero_grad(set_to_none=True)
+    loss = padding.cross_entropy(model(images.to("cuda:0")), targets.to("cuda:0"))
+    loss.backward()
+    optimizer.step()
+```
+
+The helper supports class-index cross-entropy. It averages the loss over real rows and gives dummy logits zero gradient. Layers that mix information across examples, such as training-mode BatchNorm, can still see dummy inputs. Verify end-to-end behavior for those models.
+
+## Compare AdamW implementations
+
+`tune_adamw()` measures full training-step throughput and peak allocated and reserved CUDA memory for plain, foreach, and fused AdamW. It uses your model, optimizer settings, and a representative fixed batch. Set `baseline` to the implementation you already use. For a typical CUDA AdamW with default implementation flags, use `baseline="foreach"` if that is what your PyTorch build uses.
+
+```python
+import torch
+from batchmargin import OneBatchRun, tune_adamw
+
+device = "cuda:0"
+inputs, targets = next(iter(train_loader))
+inputs, targets = inputs.to(device), targets.to(device)
+
+
+def make_run():
+    model = MyModel().to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    return OneBatchRun(model, optimizer, lambda: loss_fn(model(inputs), targets))
+
+
+report = tune_adamw(make_run, batch_size=len(inputs), baseline="foreach", device=device)
+print(report.summary())
+
+if report.recommended is not None:
+    print("Use these AdamW keyword arguments:", report.recommended.optimizer_flags)
+```
+
+Return fresh, disposable model and optimizer objects each time. If testing from a checkpoint, load the model weights into the factory's model and create an empty AdamW. The tuner uses the same starting weights and PyTorch RNG seed across variants. Keep any other randomness in your factory repeatable.
+
+The optimizer replay feeds the same baseline gradients to each variant and compares parameter changes and AdamW state on the first and last verification steps. It holds a second set of optimizer parameters and state on CUDA outside the timing trials. A separate training-path check recomputes gradients on each variant's own weights and reports differences as warnings. Both checks use the same tolerances.
+
+A switch also requires at least two complete paired timing rounds. Each pair compares the candidate and baseline in the same repeat, with order balanced across repeats. By default, the candidate must be at least 5% faster in two thirds of pairs. Set `min_speedup` to change the required fractional gain, or `repeats=6` to run each order once. The report shows the median paired gain and win count.
+
+## Tune activation checkpointing
+
+`tune_checkpointing()` tests checkpointing off and the named block setups you supply. It recommends the fastest measured setup that stays below your PyTorch peak reserved VRAM budget in every timing trial and passes a gradient and registered-buffer check. Use a fresh-state factory with a representative fixed batch, like the factory for the AdamW tuner.
+
+```python
+from batchmargin import checkpoint_blocks, tune_checkpointing
+
+report = tune_checkpointing(
+    make_run,
+    {
+        "first-four": tuple(f"encoder.layers.encoder_layer_{i}" for i in range(4)),
+        "all-twelve": tuple(f"encoder.layers.encoder_layer_{i}" for i in range(12)),
+    },
+    batch_size=32,
+    budget_bytes=1800 * 2**20,
+)
+print(report.summary())
+
+# Apply the measured setup to the model you actually train.
+if report.recommended is not None:
+    checkpoint_blocks(training_model, report.recommended.blocks)
+```
+
+Use names from `model.named_modules()` for your own architecture. Choose blocks that can safely run twice during forward and backward. The check covers gradients and registered buffers on the supplied batch. The cap covers the selected GPU's PyTorch allocator peaks during setup, warmup, and timing.
 
 ## Diagnose training memory and OOMs
 
@@ -274,6 +380,37 @@ On an RTX 5060 Laptop GPU, a synthetic FP32 CNN with seven 128×128 images peake
 
 ## Benchmarks
 
+### Paired AdamW tuning on a ViT
+
+An 87.5M-parameter Vision Transformer on an RTX 5060 Laptop GPU used one fixed batch of eight labeled DENTEX images, FP32 with TF32 off, and six paired rounds. Each round had four warmup and twelve measured steps. The three modes ran in all six possible orders.
+
+| AdamW | Median images/s | Median paired gain vs. foreach | Rounds with at least 5% gain | Peak allocated / reserved |
+| --- | ---: | ---: | ---: | ---: |
+| Plain | 106.6 | +0.5% | 2/6 | 1,436 / 1,688 MiB |
+| Foreach | 105.6 | Baseline | — | 1,741 / 2,028 MiB |
+| Fused | 127.4 | +24.9% | 5/6 | 1,436 / 1,668 MiB |
+
+Fused passed identical-gradient replay and the paired speed gate. The separate training-path check warned about `conv_proj.weight` after three independently computed updates. The tolerance stayed at `atol=1e-6` and `rtol=1e-4`.
+
+### Activation checkpointing on a ViT
+
+The same 87.5M-parameter ViT and RTX 5060 used labeled DENTEX batches, fused AdamW, and FP32 with TF32 off. The checkpointed configuration recomputed all 12 encoder blocks. All 152 parameter tensors matched exactly in the gradient audits.
+
+| Batch | Checkpointing | Median images/s | Peak allocated / reserved VRAM |
+| ---: | --- | ---: | ---: |
+| 8 | Off | 135.5 | 1,432 / 1,648 MiB |
+| 8 | All 12 blocks | 109.7 | 1,416 / 1,588 MiB |
+| 16 | Off | 149.4 | 1,743 / 1,956 MiB |
+| 16 | All 12 blocks | 116.6 | 1,468 / 1,660 MiB |
+| 32 | Off | 148.9 | 2,388 / 2,644 MiB |
+| 32 | All 12 blocks | 122.2 | 1,543 / 1,700 MiB |
+
+At batch 32, checkpointing saved 845 MiB allocated and 944 MiB reserved at an 18% throughput cost. Each mode ran six trials at batches 16 and 32, and eight trials at batch 8.
+
+A separate two-trial run of the public tuner at batch 32 and a 1,800 MiB budget selected all twelve blocks at 1,700 MiB reserved. Off and the first-four setup peaked at 2,644 and 2,200 MiB reserved, respectively.
+
+### Batch-size search
+
 On one Windows laptop with an **NVIDIA RTX 5060 Laptop GPU**, both search methods returned the same verified batch in all 16 paired trials. Median times include final verification.
 
 | DENTEX workload | Verified batch | BatchMargin | Doubling then binary |
@@ -304,6 +441,29 @@ On Windows 11 with an RTX 5060 Laptop GPU and PyTorch `2.12.0.dev20260408+cu128`
 The full BatchMargin cache took 6.1 seconds to build and raised steady-state throughput 8.0×. The partial cache had overlapping throughput ranges with the uncached baseline. MONAI cached the same selected images as shared CPU tensors. Joblib memory-mapped those images from disk, with OS page-cache residency outside the storage measurement. All three full-cache trial ranges overlapped. Cache storage excludes temporary buffers, DataLoader queues, and the rest of the training process. Augmented pixels matched across modes on eight checked sample indices.
 
 In a separate uncached DENTEX prefetch benchmark with the same model and loader settings, median throughput was 20.44 images/s with GPU prefetch off and 20.80 images/s with it on. The trial ranges overlapped. A follow-up profile measured 63–64 ms per image for PNG decoding and less than 0.6 ms per batch for GPU transfer.
+
+### Reusable GPU buffers
+
+Six paired trials per workload compared the current prefetcher with two reusable slots on the RTX 5060. Both modes used the same FP32 training steps and pinned batches. The 512 × 512 test used synthetic pre-pinned inputs at batch 16. Cached DENTEX used two DataLoader workers, online augmentation, 256 × 256 inputs, and batch 8.
+
+| Workload | Median images/s, current → reusable | Peak allocated, current → reusable | Peak reserved, current → reusable |
+| --- | ---: | ---: | ---: |
+| 512 × 512 transfer test | 2,127.3 → 2,117.4 | 329.2 → 376.6 MiB | 526 → 468 MiB |
+| Cached DENTEX | 182.0 → 182.9 | 790.0 → 791.5 MiB | 866 → 866 MiB |
+
+Reuse removed two allocator calls per training step in both workloads. Throughput ranges overlapped. The reusable slots increased peak live allocation in the transfer test while lowering the allocator's peak reservation.
+
+### Shape-aware batching and verified tails
+
+On the RTX 5060, six rounds used the same 96 augmented DENTEX samples at 128, 192, and 256 pixels per side. The shape plans used batches of 16, 16, and 10. The padded mode added one masked dummy row to the two-image 256 × 256 tail. Three rows was the smallest padded size that fit and measured 584 MiB reserved in both isolated probes.
+
+| Batching | Median real images/s | Padding waste | Peak allocated / reserved VRAM |
+| --- | ---: | ---: | ---: |
+| Fixed, batch 10 | 193.6 | 38.7% | 821 / 1,168 MiB |
+| Shape-aware, unpadded | 287.8 | 0% | 2,268 / 3,624 MiB |
+| Shape-aware, masked tail padding | 307.3 | 1.7% | 821 / 1,494 MiB |
+
+Padding waste includes the spatial padding and the pixels processed for dummy rows. The isolated tail measurement and full-epoch peaks are separate measurements.
 
 ### Real-model loader comparison
 

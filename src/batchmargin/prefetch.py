@@ -12,6 +12,7 @@ _Batch = TypeVar("_Batch")
 
 def prefetch_to_device(
     batches: Iterable[_Batch], device: str | TorchDevice = "cuda:0",
+    *, reuse_buffers: bool = False,
 ) -> Iterator[_Batch]:
     """Yield pinned CPU batches on CUDA, overlapping the next copy with compute.
 
@@ -19,6 +20,11 @@ def prefetch_to_device(
     values pass through. Consume each batch on the current CUDA stream before
     advancing the iterator. Keep source tensors immutable while copies may
     still be in flight. The iterator limits staging to one extra GPU batch.
+
+    With reuse_buffers=True, matching contiguous tensors without gradients
+    rotate through two slots. Finish enqueueing their forward and backward
+    work before advancing. Clone any tensor or view that must outlive the
+    current iteration.
     """
     try:
         import torch
@@ -43,24 +49,54 @@ def prefetch_to_device(
             return type(value)(*items) if hasattr(value, "_fields") else items
         return value
 
-    def copy_tensor(tensor, consumer):
+    def copy_tensor(tensor, consumer, previous=None):
         if tensor.device.type != "cpu" or not tensor.is_pinned():
             raise ValueError("Prefetch input tensors must be on pinned CPU memory. Use DataLoader(pin_memory=True).")
-        result = tensor.to(target, non_blocking=True)
+        if previous is None:
+            result = tensor.to(target, non_blocking=True)
+        else:
+            result = previous.copy_(tensor, non_blocking=True)
         result.record_stream(consumer)
         return result
 
+    def copy_into_slot(host_batch, consumer, slot):
+        previous_tensors = iter(slot)
+        current_tensors = []
+
+        def stage(tensor):
+            previous = next(previous_tensors, None)
+            reusable = (
+                type(tensor) is torch.Tensor and not tensor.requires_grad and tensor.layout == torch.strided
+                and tensor.is_contiguous()
+            )
+            if previous is not None and (
+                not reusable or previous.shape != tensor.shape or previous.dtype != tensor.dtype
+                or previous.requires_grad or not previous.is_contiguous()
+            ):
+                previous = None
+            result = copy_tensor(tensor, consumer, previous)
+            current_tensors.append(result if reusable else None)
+            return result
+
+        batch = tree_map(host_batch, stage)
+        slot[:] = current_tensors
+        return batch
+
     copy_stream = torch.cuda.Stream(device=target)
     previous_step = None
-    for host_batch in batches:
+    slots = ([], []) if reuse_buffers else ()
+    for index, host_batch in enumerate(batches):
         consumer = torch.cuda.current_stream(target)
         with torch.cuda.stream(copy_stream):
-            batch = tree_map(host_batch, lambda tensor: copy_tensor(tensor, consumer))
+            if slots:
+                batch = copy_into_slot(host_batch, consumer, slots[index % 2])
+            else:
+                batch = tree_map(host_batch, lambda tensor: copy_tensor(tensor, consumer))
             ready = copy_stream.record_event()
 
         consumer.wait_event(ready)
         yield cast(_Batch, batch)
-        # Wait for the older step, leaving the latest step free to overlap the next copy.
+        # Before staging again, retire the older step whose slot can be reused.
         if previous_step is not None:
             previous_step.synchronize()
         previous_step = consumer.record_event()

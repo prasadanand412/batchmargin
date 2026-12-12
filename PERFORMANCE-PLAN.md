@@ -12,6 +12,20 @@ Prototype a byte-budgeted cache for the output of **deterministic image preproce
 
 The full cache held 180.23 MiB of pixels. The original profile measured 63–64 ms per image for PNG decoding and less than 0.6 ms per batch for CPU-to-GPU transfer. The 32 MiB result makes cache coverage the first hypothesis to test.
 
+## December 11 results
+
+Added opt-in `max_size` to `DecodedImageCache`. It downsizes images before storage and applies the same downsize on a cache miss. The benchmark used a 1,024 × 640 bounding box, then ran the existing random crop, flip, and brightness online. Across the 50 DENTEX images, cached and uncached augmented pixels matched exactly.
+
+| RAM budget | Images cached | Cache footprint | Median images/s (trial range) | Mean loader wait |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 MiB | 0/50 | 0 MiB | 16.3 (16.1–17.7) | 469.1 ms/batch |
+| 32 MiB | 50/50 | 23.90 MiB | 183.6 (180.2–187.4) | 0.21 ms/batch |
+| 256 MiB | 50/50 | 23.90 MiB | 184.5 (180.0–185.8) | 0.24 ms/batch |
+
+The 32 MiB mode used 86.7% less cache RAM than the earlier full-resolution cache. Its build took 6.8 seconds. The measured steady-state rates imply a break-even point around the third pass over this 50-image set. That is an estimate from the timed steps. The cache parity check evaluates the resized pipeline, and model quality at the reduced resolution remains to be measured.
+
+The first AdamW comparison used the same fully cached CNN. Fused AdamW took 0.11 ms per optimizer step versus 0.20 ms for the PyTorch default. End-to-end throughput ranges overlapped, and both used about 788 MiB allocated and 1,162 MiB reserved at peak. Plain, foreach, and fused agreed within tolerance when replaying identical gradients through six updates. End-to-end training agreed at step one, but the faster variants exceeded the tight parameter tolerance against plain AdamW at step six. Keep automatic selection out of the prototype until we check a model with more optimizer state and evaluate the effect on training.
+
 ## Experiments
 
 | Order | Feature | What would actually change during training | How to judge it |

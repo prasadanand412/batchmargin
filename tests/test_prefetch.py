@@ -43,8 +43,7 @@ class PrefetchTests(unittest.TestCase):
             for index in range(8)
         ]
         baseline = torch.nn.Linear(2, 1, device="cuda")
-        candidate = torch.nn.Linear(2, 1, device="cuda")
-        candidate.load_state_dict(baseline.state_dict())
+        initial = {name: value.clone() for name, value in baseline.state_dict().items()}
 
         def train(model, source):
             optimizer = torch.optim.SGD(model.parameters(), lr=.1)
@@ -55,6 +54,32 @@ class PrefetchTests(unittest.TestCase):
 
         direct = (tuple(value.to("cuda", non_blocking=True) for value in batch) for batch in batches)
         train(baseline, direct)
-        train(candidate, prefetch_to_device(batches, "cuda"))
-        for expected, actual in zip(baseline.parameters(), candidate.parameters(), strict=True):
-            torch.testing.assert_close(expected, actual, rtol=0, atol=0)
+        for reuse in (False, True):
+            with self.subTest(reuse_buffers=reuse):
+                candidate = torch.nn.Linear(2, 1, device="cuda")
+                candidate.load_state_dict(initial)
+                train(candidate, prefetch_to_device(batches, "cuda", reuse_buffers=reuse))
+                for expected, actual in zip(baseline.parameters(), candidate.parameters(), strict=True):
+                    torch.testing.assert_close(expected, actual, rtol=0, atol=0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_reuses_two_slots_and_handles_a_short_batch_and_early_close(self):
+        batches = [
+            {"pixels": torch.full((size,), index, pin_memory=True)}
+            for index, size in enumerate((8, 8, 8, 8, 3, 3))
+        ]
+        consumer = torch.cuda.Stream()
+        pointers, copies = [], []
+        with torch.cuda.stream(consumer):
+            iterator = prefetch_to_device(batches, reuse_buffers=True)
+            for _ in range(5):
+                tensor = next(iterator)["pixels"]
+                pointers.append(tensor.data_ptr())
+                copies.append(tensor.clone())
+            iterator.close()
+        consumer.synchronize()
+        self.assertNotEqual(pointers[0], pointers[1])
+        self.assertEqual(pointers[:2], pointers[2:4])
+        self.assertNotEqual(pointers[4], pointers[2])
+        for index, (actual, batch) in enumerate(zip(copies, batches)):
+            torch.testing.assert_close(actual.cpu(), torch.full_like(batch["pixels"], index))

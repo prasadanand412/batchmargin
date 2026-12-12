@@ -91,6 +91,7 @@ def _benchmark_trials(
     repeats: int,
     budget_bytes: int | None,
     headroom_bytes: int,
+    counterbalance: bool = False,
 ) -> tuple[str, dict[_Candidate, list[ThroughputTrial]]]:
     """Run one CUDA session for an ordered set of trial candidates."""
     if warmup_steps < 0 or measured_steps < 1 or repeats < 1:
@@ -117,8 +118,12 @@ def _benchmark_trials(
 
         clear()
         for repeat in range(1, repeats + 1):
-            offset = (repeat - 1) % len(candidates)
-            for candidate in candidates[offset:] + candidates[:offset]:
+            turn = (repeat - 1) // 2 if counterbalance else repeat - 1
+            offset = turn % len(candidates)
+            order = candidates[offset:] + candidates[:offset]
+            if counterbalance and repeat % 2 == 0:
+                order = order[::-1]
+            for candidate in order:
                 size = batch_for(candidate)
                 trial_budget = None
                 if budget_bytes is not None or headroom_bytes:

@@ -1,5 +1,7 @@
 from .gradient_audit import GradientAudit, GradientComparison, audit_gradients
 from .shape_plan import ShapeRecommendation, VariableBatchPlan, plan_variable_batches
+from .shape_sampler import ShapeBatchSampler
+from .tail_padding import TailPaddingDecision, VerifiedTailPadding, verify_tail_padding
 from .memory_profile import KnownStorage, MemoryPhase, TrainingMemoryProfile, profile_training_memory
 from .oom_explain import OOMExplanation, explain_oom
 from .oom_replay import OOMReplayReport, ReplayAttempt, ReplayConfig, replay_oom
@@ -7,6 +9,8 @@ from .memory_growth import MemoryGrowthReport, MemorySample, check_memory_growth
 from .dataloader import LoaderConfig, LoaderDiagnosis, LoaderReport, LoaderResult, LoaderTrial, benchmark_dataloader
 from .prefetch import prefetch_to_device
 from .image_cache import DecodedImageCache
+from .adamw import AdamWPairedSpeed, AdamWResult, AdamWTuningReport, tune_adamw
+from .checkpointing import CheckpointResult, CheckpointTuningReport, checkpoint_blocks, tune_checkpointing
 from .cuda import Reading, Recommendation, find_batch_size
 from .one_batch import OneBatchReport, OneBatchRun, ParameterCheck, check_one_batch
 
@@ -23,6 +27,10 @@ __all__ = [
     "ShapeRecommendation",
     "VariableBatchPlan",
     "plan_variable_batches",
+    "ShapeBatchSampler",
+    "TailPaddingDecision",
+    "VerifiedTailPadding",
+    "verify_tail_padding",
     "KnownStorage",
     "MemoryPhase",
     "TrainingMemoryProfile",
@@ -50,6 +58,14 @@ __all__ = [
     "benchmark_dataloader",
     "prefetch_to_device",
     "DecodedImageCache",
+    "AdamWResult",
+    "AdamWPairedSpeed",
+    "AdamWTuningReport",
+    "tune_adamw",
+    "CheckpointResult",
+    "CheckpointTuningReport",
+    "checkpoint_blocks",
+    "tune_checkpointing",
     "BatchThroughput",
     "ThroughputReport",
     "ThroughputTrial",

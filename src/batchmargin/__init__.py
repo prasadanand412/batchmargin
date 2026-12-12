@@ -11,6 +11,7 @@ from .prefetch import prefetch_to_device
 from .image_cache import DecodedImageCache
 from .adamw import AdamWPairedSpeed, AdamWResult, AdamWTuningReport, tune_adamw
 from .checkpointing import CheckpointResult, CheckpointTuningReport, checkpoint_blocks, tune_checkpointing
+from .layout import LayoutResult, LayoutTuningReport, tune_layout
 from .cuda import Reading, Recommendation, find_batch_size
 from .one_batch import OneBatchReport, OneBatchRun, ParameterCheck, check_one_batch
 
@@ -66,6 +67,9 @@ __all__ = [
     "CheckpointTuningReport",
     "checkpoint_blocks",
     "tune_checkpointing",
+    "LayoutResult",
+    "LayoutTuningReport",
+    "tune_layout",
     "BatchThroughput",
     "ThroughputReport",
     "ThroughputTrial",

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "batchmargin"
-version = "0.8.0"
+version = "0.9.0"
 description = "Check and tune PyTorch training on CUDA with disposable benchmark runs."
 readme = "README.md"
 license = "MIT"

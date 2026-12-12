@@ -326,6 +326,43 @@ if report.recommended is not None:
 
 Use names from `model.named_modules()` for your own architecture. Choose blocks that can safely run twice during forward and backward. The check covers gradients and registered buffers on the supplied batch. The cap covers the selected GPU's PyTorch allocator peaks during setup, warmup, and timing.
 
+## Tune CNN memory layout
+
+`tune_layout()` is opt-in. It times contiguous and channels-last training at your current precision, then selects the fastest median among layouts that pass the gradient audit and stay at or below the PyTorch **peak reserved VRAM** budget in every trial. Peaks include setup and warmup. The report shows samples/s and both allocated and reserved VRAM.
+
+```python
+import torch
+from batchmargin import OneBatchRun, tune_layout
+
+device = "cuda:0"
+
+
+def make_run(memory_format):
+    # Use the same fresh model, optimizer settings, and fixed CPU batch for both formats.
+    model = build_model().to(device=device, memory_format=memory_format)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+    def loss():
+        images = image_batch.to(device=device, non_blocking=True, memory_format=memory_format)
+        labels = label_batch.to(device=device, non_blocking=True)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            return torch.nn.functional.cross_entropy(model(images), labels)
+
+    return OneBatchRun(model, optimizer, loss)
+
+
+report = tune_layout(make_run, batch_size=len(image_batch), budget_bytes=700 * 2**20)
+print(report.summary())
+
+if report.recommended is not None:
+    memory_format = report.recommended.memory_format
+    training_model = build_model().to(device=device, memory_format=memory_format)
+    # Use the same memory_format in images.to(...) in your training loop.
+    optimizer = torch.optim.AdamW(training_model.parameters(), lr=1e-3)
+```
+
+Supply four-dimensional NCHW image tensors and a CNN from `build_model()`. The memory format changes tensor strides while preserving the logical NCHW shape. Convert the model before constructing its optimizer. Use the same precision for both candidates. If the timing factory reads a live DataLoader, pass `make_audit_run` with the same training settings and a fixed representative batch. Contiguous gradients serve as the reference even if contiguous training exceeds the requested budget. A layout is ineligible if that audit cannot complete or match. The tuner can return `None` when neither layout qualifies.
+
 ## Diagnose training memory and OOMs
 
 ```python
@@ -408,6 +445,30 @@ The same 87.5M-parameter ViT and RTX 5060 used labeled DENTEX batches, fused Ada
 At batch 32, checkpointing saved 845 MiB allocated and 944 MiB reserved at an 18% throughput cost. Each mode ran six trials at batches 16 and 32, and eight trials at batch 8.
 
 A separate two-trial run of the public tuner at batch 32 and a 1,800 MiB budget selected all twelve blocks at 1,700 MiB reserved. Off and the first-four setup peaked at 2,644 and 2,200 MiB reserved, respectively.
+
+### Channels-last training on the heavier DENTEX CNN
+
+On the RTX 5060 Laptop GPU, all modes used batch 8, 256 × 256 images, fused AdamW, and online augmentation on 50 labeled DENTEX images cached after decode. The table shows median end-to-end throughput across eight paired rounds and the largest allocator peaks. FP32 ran with TF32 off.
+
+| Precision | Layout | Median images/s | Peak allocated / reserved VRAM | Gradient check vs. contiguous |
+| --- | --- | ---: | ---: | --- |
+| FP32 | Contiguous | 182.3 | 787.6 / 1,162 MiB | Reference |
+| FP32 | Channels-last | 162.8 | 516.4 / 584 MiB | Passed |
+| BF16 | Contiguous | 453.3 | 293.6 / 584 MiB | Reference |
+| BF16 | Channels-last | 587.8 | 300.4 / 586 MiB | Exact match |
+
+BF16 channels-last beat its contiguous baseline by a median paired 31.1%. All eight pairs cleared 5%. FP32 channels-last saved 578 MiB reserved and was 11.1% slower by the same paired measure. The audit compared 18 parameter gradients on each of two batches within each precision. A follow-up BF16 audit found an exact match after five contiguous optimizer steps, while the same batches at initialization exceeded the default tolerance (maximum absolute difference 1.53e-5). In a 700 MiB public-API smoke test at initialization, the tuner therefore kept contiguous BF16 even though channels-last was faster. For a switch during training, audit from the checkpoint where you intend to switch.
+
+#### BF16 layout tuning from a five-step checkpoint
+
+On the same DENTEX CNN and RTX 5060 Laptop GPU, both layouts resumed from the same BF16 checkpoint, including the AdamW state. The tuner ran four paired trials at batch 8 with five warmup steps and 24 timed steps per trial.
+
+| Layout | Median images/s | Peak allocated / reserved VRAM | Gradient audit |
+| --- | ---: | ---: | --- |
+| Contiguous | 502.6 | 289.2 / 472 MiB | Passed |
+| Channels-last | 641.1 | 295.1 / 340 MiB | Exact match |
+
+The tuner selected channels-last under a 700 MiB reserved VRAM budget. The median paired gain was 24.6%, with all four pairs above 5%. Channels-last used 132 MiB less peak reserved VRAM. All 18 parameter gradients matched exactly on the fixed audit batch with the default tolerances (`rtol=1e-4`, `atol=1e-6`).
 
 ### Batch-size search
 

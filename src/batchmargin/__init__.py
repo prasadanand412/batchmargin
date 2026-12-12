@@ -12,6 +12,7 @@ from .image_cache import DecodedImageCache
 from .adamw import AdamWPairedSpeed, AdamWResult, AdamWTuningReport, tune_adamw
 from .checkpointing import CheckpointResult, CheckpointTuningReport, checkpoint_blocks, tune_checkpointing
 from .layout import LayoutResult, LayoutTuningReport, tune_layout
+from .precision import PrecisionQuality, PrecisionResult, PrecisionTrial, PrecisionTuningReport, precision_settings, tune_precision
 from .cuda import Reading, Recommendation, find_batch_size
 from .one_batch import OneBatchReport, OneBatchRun, ParameterCheck, check_one_batch
 
@@ -70,6 +71,12 @@ __all__ = [
     "LayoutResult",
     "LayoutTuningReport",
     "tune_layout",
+    "PrecisionQuality",
+    "PrecisionResult",
+    "PrecisionTrial",
+    "PrecisionTuningReport",
+    "precision_settings",
+    "tune_precision",
     "BatchThroughput",
     "ThroughputReport",
     "ThroughputTrial",

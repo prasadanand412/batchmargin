@@ -101,13 +101,13 @@ def audit_gradients(
         torch.cuda.synchronize(target)
         return torch.cuda.max_memory_allocated(target)
 
-    def snapshot_gradient(parameter):
+    def cpu_gradient(parameter, *, copy):
         gradient = parameter.grad
         if gradient is None:
             return None
         if gradient.layout != torch.strided:
             raise ValueError("Gradient auditing requires dense parameter gradients.")
-        return gradient.detach().to(device="cpu", copy=True)
+        return gradient.detach().to(device="cpu", copy=copy)
 
     with torch.enable_grad():
         model = make_model()
@@ -118,7 +118,7 @@ def audit_gradients(
         })
         model.zero_grad(set_to_none=True)
         reference_peak = run_backward(model, reference_backward)
-        expected = {name: snapshot_gradient(parameter) for name, parameter in model.named_parameters()}
+        expected = {name: cpu_gradient(parameter, copy=True) for name, parameter in model.named_parameters()}
         del model
 
         candidate = make_model()
@@ -133,7 +133,7 @@ def audit_gradients(
     comparisons = []
     for name, parameter in parameters.items():
         reference = expected.pop(name)
-        actual = snapshot_gradient(parameter)
+        actual = cpu_gradient(parameter, copy=False)
         if reference is None and actual is None:
             continue
         if actual is None:

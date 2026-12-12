@@ -363,6 +363,35 @@ if report.recommended is not None:
 
 Supply four-dimensional NCHW image tensors and a CNN from `build_model()`. The memory format changes tensor strides while preserving the logical NCHW shape. Convert the model before constructing its optimizer. Use the same precision for both candidates. If the timing factory reads a live DataLoader, pass `make_audit_run` with the same training settings and a fixed representative batch. Contiguous gradients serve as the reference even if contiguous training exceeds the requested budget. A layout is ineligible if that audit cannot complete or match. The tuner can return `None` when neither layout qualifies.
 
+## Tune training precision
+
+`tune_precision()` is opt-in. Give it a disposable `OneBatchRun` that uses FP32 weights and a representative fixed batch. It compares strict FP32, TF32, BF16 autocast and FP16 autocast with gradient scaling. The tuner changes precision for you. Keep the loss closure free of its own autocast and optimizer calls.
+
+```python
+import torch
+from batchmargin import OneBatchRun, tune_precision
+
+def make_run():
+    model = build_model().to(device="cuda:0", dtype=torch.float32)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    return OneBatchRun(model, optimizer, lambda: loss_fn(model(images), targets))
+
+report = tune_precision(
+    make_run,
+    batch_size=len(images),
+    budget_bytes=2500 * 2**20,
+)
+print(report.summary())
+if report.recommended is not None:
+    print("Precision to try:", report.recommended.mode)
+```
+
+Here `images` and `targets` are a fixed batch on CUDA. The report shows throughput, peak allocated and reserved VRAM, skipped FP16 updates, and gradient drift against strict FP32. Overflow retries reuse the batch and count toward wall time. Only complete trials count, and the selected mode must fit the peak reserved budget in every trial and pass the finite-gradient screen. FP32 gradient agreement is diagnostic across different precisions.
+
+For the optional held-out check, pass `evaluate_quality(mode, seed)`, a callback that starts from a matched checkpoint for that seed, trains for the same number of successful updates, and returns a score between 0 and 1 on the same held-out split. The tuner calls it once per mode and seed for the short-test winner and strict FP32. It uses five paired seeds and a two-sided 95% interval. With `quality_margin=0.01`, the entire interval must fit inside ±1 percentage point. A failed or inconclusive check falls back to FP32 if it passed the short test and fits. Otherwise the tuner returns no recommendation. The budget applies to short trials. Without the callback, the report says **held-out quality not evaluated**.
+
+To apply the result in a training loop, use `with precision_settings(report.recommended.mode) as autocast_dtype:` around the run. Use `torch.autocast("cuda", dtype=autocast_dtype, enabled=autocast_dtype is not None)` around the forward and loss only. Use a `GradScaler` for FP16 updates. The context restores PyTorch precision flags on exit. Run the tuner in a process without concurrent training because those flags apply across the process.
+
 ## Diagnose training memory and OOMs
 
 ```python
@@ -469,6 +498,29 @@ On the same DENTEX CNN and RTX 5060 Laptop GPU, both layouts resumed from the sa
 | Channels-last | 641.1 | 295.1 / 340 MiB | Exact match |
 
 The tuner selected channels-last under a 700 MiB reserved VRAM budget. The median paired gain was 24.6%, with all four pairs above 5%. Channels-last used 132 MiB less peak reserved VRAM. All 18 parameter gradients matched exactly on the fixed audit batch with the default tolerances (`rtol=1e-4`, `atol=1e-6`).
+
+### Precision on the DENTEX Vision Transformer
+
+On the RTX 5060 Laptop GPU, four rotated trials started at the same three-step checkpoint of the 87.5M-parameter ViT. All used batch 32 and fused AdamW. The gradient column shows the largest relative L2 error across tensors with reference gradient norm at least 1e-5.
+
+| Precision | Median images/s | Peak allocated / reserved VRAM | Worst gradient error vs. strict FP32 | Skipped updates |
+| --- | ---: | ---: | ---: | ---: |
+| Strict FP32 | 178.8 | 2,386 / 2,638 MiB | Exact repeat | 0/44 |
+| TF32 | 246.4 | 2,386 / 3,566 MiB | 0.112% | 0/44 |
+| BF16 autocast | 449.8 | 1,999 / 2,302 MiB | 1.455% | 0/44 |
+| FP16 autocast + scaler | 438.5 | 1,999 / 2,302 MiB | 0.313% | 0/44 |
+
+BF16 and FP16 each won two head-to-head rounds. The speed gap between them was inconclusive in the short benchmark.
+
+In a separate quality test, each of five matched seeds used 90 successful updates and the same 138-image holdout. All models used strict FP32 evaluation. Neither mixed-precision mode skipped an update.
+
+| Training precision | Mean held-out macro AP | Difference vs. FP32 in points | Paired 95% interval in points |
+| --- | ---: | ---: | ---: |
+| Strict FP32 | 49.09% | Reference | |
+| BF16 | 48.79% | −0.29 | −0.86 to +0.27 |
+| FP16 | 49.01% | −0.08 | −0.43 to +0.27 |
+
+Both intervals met the predeclared ±1 point margin for the mean paired difference on this workload. BF16 was 1.02 points below FP32 on one seed.
 
 ### Batch-size search
 

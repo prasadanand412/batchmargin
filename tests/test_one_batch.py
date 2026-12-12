@@ -96,3 +96,27 @@ class OneBatchTests(unittest.TestCase):
         self.assertEqual(report.stop_reason, "non_finite_loss")
         self.assertEqual(report.steps_completed, 0)
         self.assertFalse(any(item.changed for item in report.parameters))
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "CUDA is required")
+    def test_reports_dense_and_sparse_non_finite_cuda_gradients_in_parameter_order(self):
+        model = nn.ModuleDict({
+            "invalid": nn.Embedding(4, 2, sparse=True, device="cuda"),
+            "valid": nn.Linear(2, 1, bias=False, device="cuda"),
+            "also_invalid": nn.Linear(2, 1, bias=False, device="cuda"),
+        })
+        with torch.no_grad():
+            model["invalid"].weight.zero_()
+            model["also_invalid"].weight.zero_()
+        indices = torch.tensor([0, 0, 1], device="cuda")
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+
+        def loss():
+            return (model["invalid"](indices).sqrt().sum()
+                    + model["valid"].weight.square().sum()
+                    + model["also_invalid"].weight.sqrt().sum())
+
+        report = check_one_batch(lambda: OneBatchRun(model, optimizer, loss))
+        self.assertEqual(report.stop_reason, "non_finite_gradients")
+        self.assertEqual(report.non_finite_parameters, ("invalid.weight", "also_invalid.weight"))
+        self.assertEqual(report.steps_completed, 0)
+        self.assertFalse(any(item.changed for item in report.parameters))

@@ -55,17 +55,21 @@ class ShapeBatchSampler:
         """Select a reproducible shuffle for this epoch."""
         self._epoch = epoch
 
+    def _slices(self, indices: list[int], size: int) -> Iterator[list[int]]:
+        stop = len(indices) - len(indices) % size if self._drop_last else len(indices)
+        return (indices[start:start + size] for start in range(0, stop, size))
+
     def __iter__(self) -> Iterator[list[int]]:
+        if not self._shuffle:
+            return (batch for indices, size in self._buckets for batch in self._slices(indices, size))
+
         rng = Random(self._seed + self._epoch)
         batches = []
-        for indices, size in self._buckets:
-            indices = indices.copy()
-            if self._shuffle:
-                rng.shuffle(indices)
-            stop = len(indices) - len(indices) % size if self._drop_last else len(indices)
-            batches.extend(indices[start:min(start + size, stop)] for start in range(0, stop, size))
-        if self._shuffle:
-            rng.shuffle(batches)
+        for original, size in self._buckets:
+            indices = original.copy()
+            rng.shuffle(indices)
+            batches.extend(self._slices(indices, size))
+        rng.shuffle(batches)
         return iter(batches)
 
     def __len__(self) -> int:

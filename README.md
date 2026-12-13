@@ -559,6 +559,25 @@ The Colab and Kaggle notebooks installed the same checksum-verified v0.11.0 whee
 
 The T4 gradient check used a deliberately incorrect FP16 training path. The two Kaggle GPUs were tested individually.
 
+#### Fashion-MNIST and Red Wine Quality across GPUs
+
+We ran the same published v0.11.0 wheel on a CNN using [Fashion-MNIST](https://www.kaggle.com/datasets/zalando-research/fashionmnist) and an MLP using [Red Wine Quality](https://www.kaggle.com/datasets/uciml/red-wine-quality-cortez-et-al-2009). Each runtime verified the same data archives and used the same fixed labeled batches sampled with seed 42. The image batch had 64 examples and the wine batch had 128. Both models used AdamW. The precision and checkpointing comparisons used four trials with two warmup and six timed updates per trial, under a 512 MiB reserved VRAM budget. The precision limits were a minimum per-parameter gradient cosine of 0.95 and a maximum relative L2 error of 10%.
+
+| Runtime | Dataset | Strict FP32 samples/s | Strict FP32 peak allocated / reserved VRAM | Incorrect FP16 gradients rejected | FP16 buffer and RNG rollback | Checkpoint audit at batch 8 |
+| --- | --- | ---: | ---: | --- | --- | --- |
+| RTX 5060 Laptop GPU | Fashion-MNIST | 27,699.6 | 108.7 / 132 MiB | Pass | Pass, 5 forced skips | Pass |
+| RTX 5060 Laptop GPU | Red Wine Quality | 78,307.2 | 65.1 / 66 MiB | Pass | Pass, 5 forced skips | Pass |
+| Colab Tesla T4 | Fashion-MNIST | 14,146.2 | 60.9 / 74 MiB | Pass | Pass, 5 forced skips | Pass |
+| Colab Tesla T4 | Red Wine Quality | 59,891.1 | 17.4 / 22 MiB | Pass | Pass, 5 forced skips | Pass |
+| Kaggle Tesla T4, device 0 | Fashion-MNIST | 12,585.9 | 77.9 / 90 MiB | Pass | Pass, 5 forced skips | Pass |
+| Kaggle Tesla T4, device 0 | Red Wine Quality | 69,842.8 | 18.4 / 24 MiB | Pass | Pass, 5 forced skips | Pass |
+| Kaggle Tesla T4, device 1 | Fashion-MNIST | 12,578.1 | 77.9 / 90 MiB | Pass | Pass, 5 forced skips | Pass |
+| Kaggle Tesla T4, device 1 | Red Wine Quality | 64,235.8 | 18.4 / 24 MiB | Pass | Pass, 5 forced skips | Pass |
+
+The tuner recommended strict FP32 and kept checkpointing off for both datasets on every device. On Fashion-MNIST, FP16 was the timing winner on Kaggle at 14,256.6 and 14,045.2 images/s. Its minimum gradient cosine was −0.404492 on each T4, below the configured limit. The tuner reported TF32 and BF16 unavailable on the T4.
+
+Throughput figures are medians for short training steps. The 5060 ran PyTorch `2.12.0.dev20260408+cu128`, Colab ran `2.14.1+cu130`, and Kaggle ran `2.11.0+cu130`. Software and host differences affect the timing comparison. Held-out quality was not evaluated.
+
 ### Batch-size search
 
 On one Windows laptop with an **NVIDIA RTX 5060 Laptop GPU**, both search methods returned the same verified batch in all 16 paired trials. Median times include final verification.

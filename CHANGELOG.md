@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.11.0 · 2026-12-13
+
+### Added
+
+- `tune_precision()` accepts optional `min_gradient_cosine` and `max_relative_gradient_error` limits against strict FP32. The report identifies the fastest mode within the VRAM budget and the fastest mode that also passed the gradient check.
+- `tune_checkpointing()` accepts a separate `make_audit_run` factory so a smaller batch can verify gradient and buffer agreement while the original batch is used for timing and VRAM checks.
+
+### Fixed
+
+- FP16 overflow retries restore registered model buffers and the default Python, PyTorch CPU, and selected CUDA device random states. The same rollback applies during the gradient audit.
+
 ## 0.10.1 · 2026-12-13
 
 ### Fixed

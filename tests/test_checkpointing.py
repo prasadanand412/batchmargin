@@ -74,6 +74,51 @@ class CheckpointingTests(unittest.TestCase):
         self.assertEqual(model[0].forward, original)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_separate_small_audit_avoids_full_batch_reference_oom(self):
+        observed = []
+        measuring = False
+
+        def run(batch_size):
+            model = torch.nn.Sequential(torch.nn.Linear(6, 5), torch.nn.Tanh()).cuda()
+            inputs = torch.ones((batch_size, 6), device="cuda")
+            optimizer = torch.optim.SGD(model.parameters(), lr=.01)
+
+            def loss():
+                observed.append((measuring, len(inputs)))
+                if not measuring and len(inputs) == 8:
+                    raise torch.cuda.OutOfMemoryError("simulated full-batch reference OOM")
+                return model(inputs).square().mean()
+
+            return OneBatchRun(model, optimizer, loss)
+
+        def benchmark(factory, setups, batch_for, **settings):
+            nonlocal measuring
+            measuring = True
+            try:
+                trials = {}
+                for name in setups:
+                    reserved = 300 if name == "off" else 150
+                    with patch("torch.cuda.max_memory_reserved", return_value=reserved):
+                        factory(name)()
+                    trials[name] = [ThroughputTrial(batch_for(name), 1, "ok", 1., 100., reserved)]
+                return settings["device"], trials
+            finally:
+                measuring = False
+
+        config = dict(batch_size=8, budget_bytes=200, warmup_steps=0, measured_steps=1, repeats=1,
+                      audit_warmup_steps=0)
+        with patch("batchmargin.checkpointing._benchmark_trials", side_effect=benchmark):
+            same = tune_checkpointing(lambda: run(8), {"blocks": ("0",)}, **config)
+            self.assertIsNone(same.recommended)
+            self.assertIn("out of CUDA memory", same.results[1].verification_issue)
+            observed.clear()
+            smaller = tune_checkpointing(lambda: run(8), {"blocks": ("0",)}, make_audit_run=lambda: run(2), **config)
+        self.assertEqual(observed, [(True, 8), (True, 8), (False, 2), (False, 2)])
+        self.assertEqual(smaller.recommended.name, "blocks")
+        self.assertTrue(smaller.recommended.gradients_match)
+        self.assertIn("separate audit workload", smaller.summary())
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_selects_fastest_setup_that_fits_and_passes_verification(self):
         inputs = torch.ones((4, 6), device="cuda")
         def make_run():

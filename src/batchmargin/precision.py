@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from math import isfinite, sqrt
+import random
 from statistics import mean, median, stdev
 from typing import TYPE_CHECKING, Callable, Iterator, Literal
 
@@ -61,6 +62,7 @@ class PrecisionResult:
     audit_status: str
     worst_relative_gradient_error: float | None
     min_gradient_cosine: float | None
+    gradient_check_passed: bool = False
 
     @property
     def median_samples_per_second(self) -> float | None:
@@ -93,6 +95,7 @@ class PrecisionTuningReport:
     fastest: PrecisionResult | None
     recommended: PrecisionResult | None
     quality: PrecisionQuality | None
+    performance_winner: PrecisionResult | None = None
 
     def summary(self) -> str:
         def fmt(value, divisor=1):
@@ -101,11 +104,17 @@ class PrecisionTuningReport:
         lines = ["Precision | samples/s | allocated / reserved MiB | budget | skipped | audit"]
         for row in self.results:
             skips = sum(trial.skipped_updates for trial in row.trials)
+            audit = row.audit_status
+            if row.worst_relative_gradient_error is not None:
+                audit += (f" (max relative L2 {row.worst_relative_gradient_error:.3g}, "
+                          f"min cosine {row.min_gradient_cosine:.6f})")
             lines.append(
                 f"{row.mode} | {fmt(row.median_samples_per_second)} | "
                 f"{fmt(row.peak_allocated_bytes, 2**20)} / {fmt(row.peak_reserved_bytes, 2**20)} | "
-                f"{'fits' if row.fits_budget else '-'} | {skips} | {row.audit_status}"
+                f"{'fits' if row.fits_budget else '-'} | {skips} | {audit}"
             )
+        if self.performance_winner is not None:
+            lines.append(f"Fastest within VRAM budget: {self.performance_winner.mode}")
         lines.append(f"Fastest eligible short test: {self.fastest.mode if self.fastest else 'none'}")
         if self.quality is None:
             lines.append("Held-out quality: not evaluated")
@@ -141,6 +150,32 @@ def _compare_quality(evaluate, mode, seeds, margin):
     return PrecisionQuality(mode, margin, tuple(rows), (low, high), status)
 
 
+def _snapshot_retry_state(model, target, torch):
+    # Save each shared buffer once, while retaining its original registrations.
+    slots = []
+    values = {}
+    for module in model.modules():
+        for name, buffer in module._buffers.items():
+            slots.append((module, name, buffer))
+            if buffer is not None and id(buffer) not in values:
+                values[id(buffer)] = (buffer, buffer.detach().clone())
+    cpu_rng = torch.get_rng_state()
+    device_rng = torch.cuda.get_rng_state(target)
+    python_rng = random.getstate()
+
+    def restore():
+        with torch.no_grad():
+            for original, saved in values.values():
+                original.copy_(saved)
+            for module, name, buffer in slots:
+                module._buffers[name] = buffer
+        torch.set_rng_state(cpu_rng)
+        torch.cuda.set_rng_state(device_rng, target)
+        random.setstate(python_rng)
+
+    return restore
+
+
 def tune_precision(
     make_run: Callable[[], OneBatchRun],
     *,
@@ -151,6 +186,8 @@ def tune_precision(
     measured_steps: int = 10,
     repeats: int = 4,
     seed: int = 42,
+    min_gradient_cosine: float | None = None,
+    max_relative_gradient_error: float | None = None,
     evaluate_quality: Callable[[PrecisionMode, int], float] | None = None,
     quality_seeds: tuple[int, ...] = (42, 43, 44, 45, 46),
     quality_margin: float = 0.01,
@@ -158,8 +195,12 @@ def tune_precision(
     """Screen training precision on a fixed representative batch with fresh state.
 
     Return the fastest completed mode within the peak reserved budget that
-    passes a finite numerical check. Gradient drift is reported against FP32
-    when available. FP16 retries the batch after overflow, with retries timed.
+    passes a finite numerical check. Optional limits apply to the minimum
+    per-parameter cosine and maximum relative L2 error against strict FP32.
+    Setting either limit requires a usable FP32 reference. FP16 retries
+    restore registered buffers and the default Python, Torch CPU and selected
+    CUDA RNG states. The snapshot and retries are included in timing and VRAM.
+    The loss must manage any custom RNGs or external mutable state itself.
 
     Optional evaluate_quality(mode, seed) returns a held-out score in [0, 1].
     Use matched data, initialization and successful update counts. The callback
@@ -172,6 +213,15 @@ def tune_precision(
         raise ValueError("batch_size, budget_bytes, measured_steps and repeats must be positive integers.")
     if type(warmup_steps) is not int or warmup_steps < 0:
         raise ValueError("warmup_steps must be a nonnegative integer.")
+    if min_gradient_cosine is not None and not (
+        isfinite(min_gradient_cosine) and -1 <= min_gradient_cosine <= 1
+    ):
+        raise ValueError("min_gradient_cosine must be a finite value in [-1, 1].")
+    if max_relative_gradient_error is not None and not (
+        isfinite(max_relative_gradient_error) and max_relative_gradient_error >= 0
+    ):
+        raise ValueError("max_relative_gradient_error must be finite and nonnegative.")
+    require_reference = min_gradient_cosine is not None or max_relative_gradient_error is not None
     if not 0 < quality_margin <= 1:
         raise ValueError("quality_margin must be in (0, 1].")
     quality_seeds = tuple(quality_seeds)
@@ -213,6 +263,7 @@ def tune_precision(
             scaler = torch.amp.GradScaler("cuda") if mode == "fp16" else None
             for _ in range(warmup_steps + measured_steps):
                 if state["status"] == "ok":
+                    restore = _snapshot_retry_state(run.model, target, torch) if scaler is not None else None
                     for _ in range(9):
                         loss = backward(run, amp_dtype, scaler)
                         if scaler is None:
@@ -224,9 +275,11 @@ def tune_precision(
                         if scaler.get_scale() >= scale:
                             break
                         state["skips"] += 1
+                        restore()
                     else:
                         state["status"] = "retry limit reached"
                     state["finite"] = state["finite"] & loss.isfinite()
+                    del restore
                 yield
 
     def factory(mode):
@@ -251,6 +304,7 @@ def tune_precision(
         with precision_settings(mode) as amp_dtype:
             run = fresh()
             # Unscale FP16 before comparing with FP32. Reduce scale on numerical overflow.
+            restore = _snapshot_retry_state(run.model, target, torch) if mode == "fp16" else None
             for scale in ((65536., 4096., 256., 16., 1.) if mode == "fp16" else (None,)):
                 scaler = torch.amp.GradScaler("cuda", init_scale=scale) if scale is not None else None
                 loss = backward(run, amp_dtype, scaler)
@@ -262,6 +316,8 @@ def tune_precision(
                 }
                 if bool(loss.isfinite()) and values and all(bool(g.isfinite().all()) for g in values.values()):
                     return values
+                if restore is not None:
+                    restore()
         return None
 
     def describe(mode, baseline):
@@ -272,6 +328,8 @@ def tune_precision(
         if candidate is None:
             return "no finite gradients", None, None
         if baseline is None:
+            if require_reference:
+                return "FP32 reference unavailable for gradient limits", None, None
             return "finite; FP32 reference unavailable", None, None
         if candidate.keys() != baseline.keys():
             return "gradient names differ", None, None
@@ -279,10 +337,20 @@ def tune_precision(
         for name, ref in baseline.items():
             a, b = ref.reshape(-1).double(), candidate[name].reshape(-1).double()
             norm, other_norm = a.norm().item(), b.norm().item()
-            if norm >= 1e-5:
-                errors.append((b - a).norm().item() / norm)
-                similarities.append(max(-1., min(1., a.dot(b).item() / (norm * other_norm))) if other_norm else 0.)
-        return "finite", max(errors, default=None), min(similarities, default=None)
+            errors.append((b - a).norm().item() / max(norm, 1e-5))
+            if torch.equal(a, b):
+                similarities.append(1.)
+            elif norm and other_norm:
+                similarities.append(max(-1., min(1., a.dot(b).item() / (norm * other_norm))))
+            else:
+                similarities.append(0.)
+        error, cosine = max(errors), min(similarities)
+        failures = []
+        if max_relative_gradient_error is not None and error > max_relative_gradient_error:
+            failures.append(f"relative L2 exceeds {max_relative_gradient_error:g}")
+        if min_gradient_cosine is not None and cosine < min_gradient_cosine:
+            failures.append(f"cosine below {min_gradient_cosine:g}")
+        return ", ".join(failures) if failures else "finite", error, cosine
 
     with torch.random.fork_rng(devices=[target.index]), torch.cuda.device(target), torch.enable_grad():
         capability = torch.cuda.get_device_capability(target)
@@ -316,9 +384,12 @@ def tune_precision(
             else:
                 issue = next((row.status for row in trials if row.status != "ok"), "over reserved VRAM budget")
                 audit, error, cosine = issue, None, None
-            results.append(PrecisionResult(mode, tuple(trials), fits, audit, error, cosine))
+            results.append(PrecisionResult(mode, tuple(trials), fits, audit, error, cosine,
+                                           gradient_check_passed=fits and audit.startswith("finite")))
 
-        eligible = [row for row in results if row.fits_budget and row.audit_status.startswith("finite")]
+        performance_winner = max((row for row in results if row.fits_budget),
+                                 key=lambda row: row.median_samples_per_second, default=None)
+        eligible = [row for row in results if row.gradient_check_passed]
         fastest = max(eligible, key=lambda row: row.median_samples_per_second, default=None)
         quality = None
         recommended = fastest
@@ -327,4 +398,5 @@ def tune_precision(
             if quality.status != "within_margin":
                 recommended = next((row for row in eligible if row.mode == "fp32"), None)
 
-    return PrecisionTuningReport(str(target), budget_bytes, tuple(results), fastest, recommended, quality)
+    return PrecisionTuningReport(str(target), budget_bytes, tuple(results), fastest, recommended, quality,
+                                 performance_winner)

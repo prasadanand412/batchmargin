@@ -326,6 +326,8 @@ if report.recommended is not None:
 
 Use names from `model.named_modules()` for your own architecture. Choose blocks that can safely run twice during forward and backward. The check covers gradients and registered buffers on the supplied batch. The cap covers the selected GPU's PyTorch allocator peaks during setup, warmup, and timing.
 
+If the uncheckpointed batch is too large for the audit, pass `make_audit_run=make_small_run`. This second factory returns fresh state for the same model and loss on a smaller fixed batch. Both sides of the gradient and buffer audit use that smaller workload. Timing and VRAM checks still use the original training batch.
+
 ## Tune CNN memory layout
 
 `tune_layout()` is opt-in. It times contiguous and channels-last training at your current precision, then selects the fastest median among layouts that pass the gradient audit and stay at or below the PyTorch **peak reserved VRAM** budget in every trial. Peaks include setup and warmup. The report shows samples/s and both allocated and reserved VRAM.
@@ -386,7 +388,11 @@ if report.recommended is not None:
     print("Precision to try:", report.recommended.mode)
 ```
 
-Here `images` and `targets` are a fixed batch on CUDA. The report shows throughput, peak allocated and reserved VRAM, skipped FP16 updates, and gradient drift against strict FP32. Overflow retries reuse the batch and count toward wall time. Only complete trials count, and the selected mode must fit the peak reserved budget in every trial and pass the finite-gradient screen. FP32 gradient agreement is diagnostic across different precisions.
+Here `images` and `targets` are a fixed batch on CUDA. The report shows throughput, peak allocated and reserved VRAM, skipped FP16 updates, and gradient drift against strict FP32. Only complete trials count, and the selected mode must fit the peak reserved budget in every trial and pass the finite-gradient screen.
+
+To enforce gradient agreement, pass either or both of `min_gradient_cosine=0.995` and `max_relative_gradient_error=0.05`. These are example thresholds. The tuner checks the least similar and largest relative L2 error across parameters. The relative L2 denominator has a floor of `1e-5` for tiny reference gradients. With either limit, a mode needs a usable strict FP32 reference to qualify. The report distinguishes the timing winner from the fastest mode that passed the gradient check.
+
+After an FP16 overflow, the tuner restores registered model buffers and the default Python, Torch CPU, and selected CUDA device random states before retrying the same batch. Snapshots and retries count toward timing and VRAM. If the loss uses NumPy, custom generators, or other mutable state outside the model, manage that state in your workload.
 
 For the optional held-out check, pass `evaluate_quality(mode, seed)`, a callback that starts from a matched checkpoint for that seed, trains for the same number of successful updates, and returns a score between 0 and 1 on the same held-out split. The tuner calls it once per mode and seed for the short-test winner and strict FP32. It uses five paired seeds and a two-sided 95% interval. With `quality_margin=0.01`, the entire interval must fit inside ±1 percentage point. A failed or inconclusive check falls back to FP32 if it passed the short test and fits. Otherwise the tuner returns no recommendation. The budget applies to short trials. Without the callback, the report says **held-out quality not evaluated**.
 
@@ -521,6 +527,37 @@ In a separate quality test, each of five matched seeds used 90 successful update
 | FP16 | 49.01% | −0.08 | −0.43 to +0.27 |
 
 Both intervals met the predeclared ±1 point margin for the mean paired difference on this workload. BF16 was 1.02 points below FP32 on one seed.
+
+### v0.11.0 gradient limits and smaller checkpoint audits
+
+On the RTX 5060 Laptop GPU with PyTorch `2.12.0.dev20260408+cu128`, the 87.5M-parameter DENTEX ViT resumed from the same three-update strict-FP32 checkpoint with fused AdamW. Each mode ran two trials with one warmup and three timed updates. The precision run used batch 32, a 4,500 MiB reserved VRAM budget, a maximum relative gradient error of 5%, and a minimum gradient cosine of 0.995.
+
+| Precision | Median images/s | Peak allocated / reserved VRAM | Worst relative gradient error | Minimum gradient cosine |
+| --- | ---: | ---: | ---: | ---: |
+| Strict FP32 | 180.3 | 2,386.2 / 2,638 MiB | 0% | 1.000000 |
+| TF32 | 247.2 | 2,386.2 / 3,566 MiB | 0.112% | 0.999999 |
+| BF16 autocast | 448.7 | 1,998.7 / 2,302 MiB | 1.455% | 0.999898 |
+| FP16 autocast + scaler | 411.2 | 1,998.7 / 2,302 MiB | 0.313% | 0.999995 |
+
+All four modes passed the configured gradient limits and BF16 was recommended. Held-out quality was not evaluated in this run. The FP16 ViT run had zero skipped updates. A separate CUDA regression test forced overflow and verified that the timed retry and the gradient-audit retry both restored BatchNorm buffers and replayed the same random draws.
+
+The checkpointing comparison used BF16 autocast at training batch 64, with a 2,750 MiB reserved VRAM budget. Both audit paths used batch 8.
+
+| Checkpointed ViT blocks | Median images/s | Peak allocated / reserved VRAM at batch 64 | Result |
+| --- | ---: | ---: | --- |
+| Off | 488.0 | 2,752.9 / 3,086 MiB | Over budget |
+| All 12 | 395.5 | 1,574.8 / 1,838 MiB | Fits budget and passes gradient and buffer checks at batch 8 |
+
+#### Cloud GPU validation
+
+The Colab and Kaggle notebooks installed the same checksum-verified v0.11.0 wheel as the local RTX 5060 test. The cloud checks used synthetic inputs. On Kaggle, the notebook ran the three checks separately on each device.
+
+| Platform | GPUs tested | PyTorch | Gradient limits | FP16 buffer and RNG rollback | Smaller checkpoint audit |
+| --- | --- | --- | --- | --- | --- |
+| Colab | 1 × Tesla T4 | `2.14.1+cu130` | Pass | Pass | Pass |
+| Kaggle | 2 × Tesla T4 | `2.11.0+cu130` | Pass on both | Pass on both | Pass on both |
+
+The T4 gradient check used a deliberately incorrect FP16 training path. The two Kaggle GPUs were tested individually.
 
 ### Batch-size search
 

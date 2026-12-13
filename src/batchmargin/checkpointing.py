@@ -88,6 +88,7 @@ class CheckpointTuningReport:
     budget_bytes: int
     results: tuple[CheckpointResult, ...]
     recommended: CheckpointResult | None
+    uses_separate_audit_run: bool = False
 
     def summary(self) -> str:
         def memory(value):
@@ -95,8 +96,10 @@ class CheckpointTuningReport:
 
         lines = [
             f"Checkpoint tuning | reserved VRAM budget {memory(self.budget_bytes)} MiB",
-            "Setup | samples/s | peak allocated / reserved MiB | verification",
         ]
+        if self.uses_separate_audit_run:
+            lines.append("Gradient and buffer verification used the separate audit workload.")
+        lines.append("Setup | samples/s | peak allocated / reserved MiB | verification")
         for row in self.results:
             rate = row.median_samples_per_second
             rate_text = f"{rate:.1f}" if rate is not None else "unavailable"
@@ -126,6 +129,7 @@ def tune_checkpointing(
     rtol: float = 1e-4,
     atol: float = 1e-6,
     seed: int = 42,
+    make_audit_run: Callable[[], OneBatchRun] | None = None,
 ) -> CheckpointTuningReport:
     """Pick the fastest audited setup below a peak PyTorch reserved-VRAM cap.
 
@@ -134,6 +138,9 @@ def tune_checkpointing(
     off. Budget checks cover setup, warmup and measured training on one CUDA
     device. The separate gradient audit checks gradients and registered buffers
     from the same starting state, after optional uncheckpointed warmup.
+    Use make_audit_run for a smaller reproducible batch with the same model
+    and loss when the uncheckpointed training batch cannot run. Both audit
+    paths use that factory. Timing and the VRAM cap still use make_run.
     """
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("batch_size must be a positive integer.")
@@ -150,6 +157,7 @@ def tune_checkpointing(
     if not all(isfinite(value) and value >= 0 for value in (rtol, atol)):
         raise ValueError("rtol and atol must be finite and nonnegative.")
     setups = {"off": (), **{name: _block_names(blocks) for name, blocks in candidates.items()}}
+    audit_factory = make_run if make_audit_run is None else make_audit_run
 
     import torch
 
@@ -159,10 +167,10 @@ def tune_checkpointing(
     if target.index is None:
         target = torch.device("cuda", torch.cuda.current_device())
 
-    def fresh_run():
+    def fresh_run(factory):
         torch.random.default_generator.manual_seed(seed)
         torch.cuda.manual_seed(seed)
-        run = make_run()
+        run = factory()
         if any(tensor.device != target for tensor in (*run.model.parameters(), *run.model.buffers())):
             raise ValueError("Place all model parameters and buffers on the selected CUDA device.")
         run.model.train()
@@ -177,7 +185,7 @@ def tune_checkpointing(
 
     def factory(name):
         peaks[name].append(None)
-        run = fresh_run()
+        run = fresh_run(make_run)
         if setups[name]:
             checkpoint_blocks(run.model, setups[name])
         calls = 0
@@ -200,7 +208,7 @@ def tune_checkpointing(
 
         def warmed_model():
             nonlocal pending
-            pending = fresh_run()
+            pending = fresh_run(audit_factory)
             for _ in range(audit_warmup_steps):
                 update(pending)
             return pending.model
@@ -262,4 +270,5 @@ def tune_checkpointing(
 
     eligible = [row for row in results if row.fits_budget and row.gradients_match]
     recommendation = max(eligible, key=lambda row: row.median_samples_per_second, default=None)
-    return CheckpointTuningReport(str(target), budget_bytes, tuple(results), recommendation)
+    return CheckpointTuningReport(str(target), budget_bytes, tuple(results), recommendation,
+                                  uses_separate_audit_run=make_audit_run is not None)

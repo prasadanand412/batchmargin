@@ -226,9 +226,7 @@ def _show_preflight_report(
 ) -> int:
     warnings = report.warnings(min_loss_drop)
     best = report.loader.best_result if report.loader else None
-    error = report.stop_reason
-    if best is None and not error:
-        error = "No loader configuration completed within the VRAM budget."
+    error = report.failure_reason
     observed = best.median_samples_per_second if best else None
     threshold = None
     if minimum is not None:

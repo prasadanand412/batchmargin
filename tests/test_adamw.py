@@ -44,6 +44,59 @@ class AdamWTunerTests(unittest.TestCase):
         self.assertIsNone(_paired_speed(baseline, (*candidate[:2], row(1, None, "oom")), .05))
         inconsistent = (row(3, 105.), row(2, 120.), row(1, 105.))
         self.assertFalse(_paired_speed(baseline, inconsistent, .05).passed)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_rejects_non_finite_training_path_despite_replay_and_speed_pass(self):
+        import weakref
+
+        model_weights = []
+
+        def make_run():
+            model = torch.nn.Linear(1, 1, bias=False, device="cuda")
+            model_weights.append(weakref.ref(model.weight))
+            optimizer = torch.optim.AdamW(model.parameters())
+            return OneBatchRun(model, optimizer, lambda: model.weight.sum())
+
+        original_step = torch.optim.AdamW.step
+
+        def changed_step(optimizer):
+            result = original_step(optimizer)
+            group = optimizer.param_groups[0]
+            weight = group["params"][0]
+            state = optimizer.state[weight]
+            if group["fused"] and any(ref() is weight for ref in model_weights):
+                # Keep optimizer-only replay intact. A real model first drifts,
+                # then produces non-finite optimizer state on the later check.
+                if state["step"].item() == 1:
+                    with torch.no_grad():
+                        weight.add_(.1)
+                else:
+                    state["exp_avg"].fill_(float("nan"))
+            return result
+
+        def measured_trials(factory, variants, batch_for, **settings):
+            rows = {}
+            for variant in variants:
+                rate = 150. if variant == "fused" else 100.
+                rows[variant] = []
+                for repeat in (1, 2):
+                    factory(variant)()
+                    rows[variant].append(ThroughputTrial(batch_for(variant), repeat, "ok", 1., rate, 128))
+            return settings["device"], rows
+
+        with (
+            patch.object(torch.optim.AdamW, "step", changed_step),
+            patch("batchmargin.adamw._benchmark_trials", side_effect=measured_trials),
+        ):
+            report = tune_adamw(make_run, batch_size=1, warmup_steps=0, measured_steps=1,
+                                repeats=2, verify_steps=2)
+        fused = next(row for row in report.results if row.variant == "fused")
+        self.assertTrue(fused.updates_match)
+        self.assertTrue(fused.paired_speed.passed)
+        self.assertTrue(fused.training_path_non_finite)
+        self.assertIn("Training-path failure: non-finite", report.summary())
+        self.assertIsNone(report.recommended)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_tunes_all_modes_and_reports_speed_and_vram(self):
         live = torch.nn.Linear(16, 4, device="cuda")

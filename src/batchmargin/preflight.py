@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from math import isfinite
 from typing import TYPE_CHECKING, Callable, Iterable, TypeVar
 
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
 
 Batch = TypeVar("Batch")
 DEFAULT_MIN_LOSS_DROP = 0.01
+_NO_LOADER = "No loader configuration completed within the VRAM budget."
 
 
 @dataclass(frozen=True)
@@ -25,7 +27,8 @@ class PreflightWorkload:
     make_step: Callable[[int], Callable[[], None]]
     make_loader: Callable[[int, LoaderConfig], Iterable]
     make_loader_step: Callable[[int], Callable[[object], None]]
-
+    make_sized_one_batch_run: Callable[[int], OneBatchRun] | None = None
+    check_batch_size: int | None = None
 
     @classmethod
     def from_training(
@@ -53,9 +56,9 @@ class PreflightWorkload:
 
         update = standard_step if train_step is None else train_step
 
-        def make_one_batch_run():
+        def make_one_batch_run(size=check_batch_size):
             model, optimizer = make_state()
-            batch = make_batch(check_batch_size)
+            batch = make_batch(size)
             return OneBatchRun(model, optimizer, lambda: loss(model, batch))
 
         def make_loader_step(_):
@@ -68,7 +71,7 @@ class PreflightWorkload:
             batch = make_batch(size)
             return lambda: step(batch)
 
-        return cls(make_one_batch_run, make_step, make_loader, make_loader_step)
+        return cls(make_one_batch_run, make_step, make_loader, make_loader_step, make_one_batch_run, check_batch_size)
 
 
 @dataclass(frozen=True)
@@ -86,6 +89,19 @@ class PreflightReport:
     recommended_batch: int | None = None
     stop_reason: str | None = None
     verification: MemoryGrowthReport | None = None
+    diagnostic_batch_sizes: tuple[int, ...] = ()
+
+    @property
+    def failure_reason(self) -> str | None:
+        if self.stop_reason is not None:
+            return self.stop_reason
+        if self.loader is None or self.loader.best_config is None:
+            return _NO_LOADER
+        return None
+
+    @property
+    def passed(self) -> bool:
+        return self.failure_reason is None
 
     def warnings(self, min_relative_loss_drop: float = DEFAULT_MIN_LOSS_DROP) -> tuple[PreflightWarning, ...]:
         if not isfinite(min_relative_loss_drop) or not 0 <= min_relative_loss_drop <= 1:
@@ -114,6 +130,9 @@ class PreflightReport:
 
     def summary(self, *, min_relative_loss_drop: float = DEFAULT_MIN_LOSS_DROP) -> str:
         lines = [f"One-batch check: {self.one_batch.steps_completed} steps"]
+        if self.diagnostic_batch_sizes:
+            tried = ", ".join(map(str, self.diagnostic_batch_sizes))
+            lines.append(f"Diagnostic batch sizes tried: {tried}.")
         if self.one_batch.losses:
             lines.append(f"Loss: {self.one_batch.losses[0]:.4g} to {self.one_batch.losses[-1]:.4g}")
         change = self.one_batch.observed_loss_change
@@ -193,7 +212,11 @@ def run_preflight(
     repeats: int = 3,
     verify_steps: int = 0,
 ) -> PreflightReport:
-    """Check training, find a batch that fits, compare speed, then tune loading."""
+    """Check training, find a batch that fits, compare speed, then tune loading.
+
+    Workloads built with from_training start the diagnostic within cap and
+    retry a smaller batch on CUDA OOM. Fixed diagnostic callbacks run once.
+    """
     sizes = tuple(batch_sizes)
     configs = tuple(loader_configs)
     if cap < 1 or any(type(size) is not int or not 1 <= size <= cap for size in sizes):
@@ -208,9 +231,12 @@ def run_preflight(
     if type(verify_steps) is not int or (verify_steps != 0 and verify_steps < 6):
         raise ValueError("verify_steps must be zero or at least six.")
 
-    check = check_one_batch(workload.make_one_batch_run, steps=check_steps)
+    check, attempts = _run_diagnostic(workload, cap, check_steps)
+    report = partial(PreflightReport, check, diagnostic_batch_sizes=attempts)
+    if check.stop_reason == "oom":
+        return report(stop_reason="The one-batch diagnostic ran out of CUDA memory.")
     if check.stop_reason != "completed" or check.missing_from_optimizer:
-        return PreflightReport(check, stop_reason="Fix the one-batch check before tuning.")
+        return report(stop_reason="Fix the one-batch check before tuning.")
 
     def probe(size):
         step = workload.make_step(size)
@@ -219,7 +245,7 @@ def run_preflight(
 
     memory = find_batch_size(probe, device=device, cap=cap, headroom=headroom)
     if memory.verified_batch is None:
-        return PreflightReport(check, memory, stop_reason="No batch passed memory verification.")
+        return report(memory, stop_reason="No batch passed memory verification.")
 
     eligible = tuple(size for size in sizes if size <= memory.verified_batch)
     if not eligible:
@@ -237,26 +263,50 @@ def run_preflight(
     throughput = benchmark_throughput(workload.make_step, eligible, **timing)
     recommended = _recommend(throughput, near_tie)
     if recommended is None:
-        return PreflightReport(check, memory, throughput, stop_reason="No candidate completed all throughput trials within the VRAM budget.")
+        return report(memory, throughput, stop_reason="No candidate completed all throughput trials within the VRAM budget.")
 
     loader = benchmark_dataloader(
         lambda config: workload.make_loader(recommended, config),
         lambda: workload.make_loader_step(recommended),
         configs, batch_size=recommended, **timing,
     )
+    if loader.best_config is None:
+        return report(memory, throughput, loader, stop_reason=_NO_LOADER)
     verification = None
-    if verify_steps and loader.best_config is not None:
+    if verify_steps:
         verification = check_memory_growth(
             lambda: workload.make_step(recommended), device=device,
             warmup_steps=warmup_steps, measured_steps=verify_steps,
         )
         if verification.status == "oom":
-            return PreflightReport(
-                check, memory, throughput, loader,
+            return report(
+                memory, throughput, loader,
                 stop_reason=f"Longer verification hit CUDA OOM at batch {recommended}.",
                 verification=verification,
             )
-    return PreflightReport(check, memory, throughput, loader, recommended, verification=verification)
+    return report(memory, throughput, loader, recommended, verification=verification)
+
+
+def _run_diagnostic(workload, cap, steps):
+    import torch
+
+    attempts = []
+    factory = workload.make_sized_one_batch_run
+    size = min(cap, workload.check_batch_size or cap) if factory is not None else None
+    make_run = workload.make_one_batch_run
+    while True:
+        if size is not None:
+            attempts.append(size)
+            make_run = partial(factory, size)
+        try:
+            return check_one_batch(make_run, steps=steps), tuple(attempts)
+        except torch.cuda.OutOfMemoryError:
+            pass
+        # The failed run is out of scope before clearing the allocator and retrying.
+        torch.cuda.empty_cache()
+        if size is None or size == 1:
+            return OneBatchReport((), 0, (), "oom"), tuple(attempts)
+        size = (size + 1) // 2
 
 
 def _describe_rate(rate: float | None, trials: Iterable[ThroughputTrial]) -> str:

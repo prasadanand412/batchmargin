@@ -40,7 +40,8 @@ def tune(
     Use loss_fn for tensor pairs, or batch_loss for other batch layouts. A
     custom batch_loss or train_step handles its own device transfer and
     precision. The one-batch check always uses the loss and a standard
-    optimizer step. The factory creates fresh state for each trial.
+    optimizer step. Its starting size is capped by cap, and it retries
+    smaller batches on CUDA OOM. The factory creates fresh state for each trial.
     """
     if (loss_fn is None) == (batch_loss is None):
         raise ValueError("Supply exactly one of loss_fn or batch_loss.")
@@ -57,8 +58,10 @@ def tune(
     if not sizes or any(type(size) is not int or size < 1 for size in sizes):
         raise ValueError("batch_sizes must contain positive integers.")
     limit = max(sizes) if cap is None else cap
-    if not 1 <= check_batch_size <= length or not 1 <= limit <= length:
-        raise ValueError("The dataset must contain enough examples for check_batch_size and cap.")
+    if type(check_batch_size) is not int or check_batch_size < 1:
+        raise ValueError("check_batch_size must be a positive integer")
+    if not 1 <= limit <= length:
+        raise ValueError("The dataset must contain enough examples for cap.")
     largest_candidate = max(sizes)
     required_examples = largest_candidate * (warmup_steps + measured_steps)
     if length < required_examples:

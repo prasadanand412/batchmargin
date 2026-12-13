@@ -18,6 +18,7 @@ _FLAGS = {
 }
 _MIB = 2**20
 _MIN_SPEEDUP = 0.05
+_NON_FINITE_TRAINING_PATH = "non-finite parameters or AdamW state"
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,7 @@ class AdamWResult:
     verification_issue: str | None = None
     training_path_warning: str | None = None
     paired_speed: AdamWPairedSpeed | None = None
+    training_path_non_finite: bool = False
 
     @property
     def optimizer_flags(self) -> dict[str, bool]:
@@ -85,7 +87,8 @@ class AdamWTuningReport:
                 f"{memory(row.peak_reserved_bytes)} | {status}"
             )
             if row.training_path_warning:
-                lines.append(f"  Training-path warning: {row.training_path_warning}")
+                status = "failure" if row.training_path_non_finite else "warning"
+                lines.append(f"  Training-path {status}: {row.training_path_warning}")
             if row.paired_speed is not None:
                 pair = row.paired_speed
                 lines.append(
@@ -93,7 +96,9 @@ class AdamWTuningReport:
                     f"{pair.wins}/{len(pair.ratios)} rounds with at least {pair.min_speedup:.1%} gain "
                     f"({'pass' if pair.passed else 'below required consistency'})."
                 )
-        if self.recommended is None:
+        if any(row.variant == self.baseline and row.training_path_non_finite for row in self.results):
+            lines.append("No recommendation. Baseline training-path check was non-finite.")
+        elif self.recommended is None:
             lines.append(f"Keep {self.baseline}. No verified speedup.")
         else:
             lines.append(f"Switch from {self.baseline} to {self.recommended.variant}.")
@@ -120,10 +125,11 @@ def _paired_speed(reference_trials, candidate_trials, min_speedup):
 
 def _recommend(results, baseline):
     reference = next(row for row in results if row.variant == baseline)
-    if not reference.updates_match:
+    if not reference.updates_match or reference.training_path_non_finite:
         return None
     candidates = [
         row for row in results if row.variant != baseline and row.updates_match
+        and not row.training_path_non_finite
         and row.paired_speed is not None and row.paired_speed.passed
     ]
     return max(candidates, key=lambda row: row.paired_speed.median_speedup, default=None)
@@ -155,8 +161,9 @@ def tune_adamw(
     each variant and compares parameter changes and AdamW state after one and
     verify_steps updates. This uses extra GPU memory outside the benchmark.
     A separate training-path check recomputes gradients for each variant and
-    reports differences as warnings. Recommendations require matching replay,
-    completed paired rounds, and min_speedup in at least two thirds of pairs.
+    reports finite differences as warnings and rejects non-finite parameters or
+    optimizer state. Recommendations require matching replay, completed paired
+    rounds, and min_speedup in at least two thirds of pairs.
     Timing includes forward, backward, and the optimizer step. VRAM peaks
     include setup and warmup. Run with an otherwise idle CUDA process.
     """
@@ -290,17 +297,18 @@ def tune_adamw(
             optimizer.step()
         snapshot = {}
         changed = False
+        difference = None
         for name in optimized_names:
             actual = update(name, parameters[name], optimizer)
             if not finite(actual):
-                return None, "non-finite parameters or AdamW state"
+                return None, _NON_FINITE_TRAINING_PATH
             changed |= bool(torch.count_nonzero(actual[0]))
             if expected is None:
                 snapshot[name] = actual
-            else:
-                issue = mismatch(name, actual, expected[name], steps)
-                if issue is not None:
-                    return None, issue
+            elif difference is None:
+                difference = mismatch(name, actual, expected[name], steps)
+        if difference is not None:
+            return None, difference
         return (snapshot, None) if changed else (None, "no parameters changed")
 
     def checked_training_path(variant, steps, expected=None):
@@ -343,18 +351,25 @@ def tune_adamw(
             variant: checked_replay(variant) for variant in _FLAGS if variant != baseline
         }
         warnings = {}
+        non_finite = set()
         for steps in sorted({1, verify_steps}):
             expected, issue = checked_training_path(baseline, steps)
             if issue is not None:
+                if issue == _NON_FINITE_TRAINING_PATH:
+                    non_finite.add(baseline)
+                    warnings[baseline] = f"reference training-path check: {issue}"
                 for variant in _FLAGS:
                     warnings.setdefault(variant, f"reference training-path check: {issue}")
                 break
             for variant in _FLAGS:
-                if variant == baseline or variant in warnings:
+                if variant == baseline or variant in non_finite:
                     continue
                 _, issue = checked_training_path(variant, steps, expected)
-                if issue is not None:
+                if issue == _NON_FINITE_TRAINING_PATH:
+                    non_finite.add(variant)
                     warnings[variant] = issue
+                elif issue is not None:
+                    warnings.setdefault(variant, issue)
             del expected
 
         _, trials = _benchmark_trials(
@@ -375,5 +390,6 @@ def tune_adamw(
             max((reserved for _, reserved in measured), default=None),
             issues.get(variant) is None, issues.get(variant), warnings.get(variant),
             _paired_speed(trials[baseline], trials[variant], min_speedup) if variant != baseline else None,
+            training_path_non_finite=variant in non_finite,
         ))
     return AdamWTuningReport(str(target), baseline, tuple(results), _recommend(results, baseline))

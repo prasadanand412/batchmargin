@@ -5,10 +5,52 @@ import torch
 from torch import nn
 from torch.utils.data import TensorDataset
 
-from batchmargin import LoaderConfig, tune
+from batchmargin import LoaderConfig, Recommendation, tune
 
 
 class TuneTests(unittest.TestCase):
+    def test_diagnostic_respects_cap_and_retries_cuda_oom_with_fresh_state(self):
+        dataset = TensorDataset(torch.ones(8, 1), torch.zeros(8, 1))
+        models = []
+        sizes = []
+
+        def make_state():
+            model = nn.Linear(1, 1)
+            models.append(model)
+            return model, torch.optim.SGD(model.parameters(), lr=.1)
+
+        def batch_loss(model, batch):
+            inputs, targets = batch
+            sizes.append(len(inputs))
+            if len(inputs) > 2:
+                raise torch.cuda.OutOfMemoryError("simulated CUDA OOM")
+            return nn.functional.mse_loss(model(inputs), targets)
+
+        memory = Recommendation("cuda:0", None, None, 0, (), 0.)
+        with patch("batchmargin.preflight.find_batch_size", return_value=memory) as finder:
+            report = tune(
+                make_state, dataset, batch_loss=batch_loss, batch_sizes=[1, 2, 4], cap=4,
+                device="cpu", check_steps=1, warmup_steps=0, measured_steps=1,
+            )
+        finder.assert_called_once()
+        self.assertEqual(sizes, [4, 2])
+        self.assertEqual(report.diagnostic_batch_sizes, (4, 2))
+        self.assertEqual(report.one_batch.steps_completed, 1)
+        self.assertIsNot(models[0], models[1])
+
+    def test_diagnostic_reports_cuda_oom_when_batch_one_fails(self):
+        dataset = TensorDataset(torch.ones(3, 1), torch.zeros(3, 1))
+        with patch("batchmargin.preflight.find_batch_size") as finder:
+            with patch("batchmargin.preflight.check_one_batch", side_effect=torch.cuda.OutOfMemoryError):
+                report = tune(
+                    lambda: None, dataset, nn.functional.mse_loss, batch_sizes=[1, 3], cap=3,
+                    device="cpu", warmup_steps=0, measured_steps=1,
+                )
+        finder.assert_not_called()
+        self.assertEqual(report.diagnostic_batch_sizes, (3, 2, 1))
+        self.assertEqual(report.one_batch.stop_reason, "oom")
+        self.assertFalse(report.passed)
+
     def test_reuses_existing_preflight_with_disposable_state(self):
         caller = nn.Linear(1, 1)
         original = caller.weight.detach().clone()

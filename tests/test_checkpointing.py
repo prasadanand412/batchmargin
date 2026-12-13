@@ -1,4 +1,5 @@
 from copy import deepcopy
+import gc
 import unittest
 from unittest.mock import patch
 
@@ -29,6 +30,29 @@ class StatefulBlock(torch.nn.Module):
 
 
 class CheckpointingTests(unittest.TestCase):
+    def test_copy_uses_its_own_parameters_and_survives_original_deletion(self):
+        original = torch.nn.Sequential(torch.nn.Linear(1, 1, bias=False))
+        with torch.no_grad():
+            original[0].weight.fill_(2.)
+        checkpoint_blocks(original, ("0",))
+        copied = deepcopy(original)
+        with torch.no_grad():
+            copied[0].weight.fill_(5.)
+
+        inputs = torch.ones(1, 1, requires_grad=True)
+        output = copied(inputs)
+        self.assertEqual(output.item(), 5.)
+        output.sum().backward()
+        self.assertIsNone(original[0].weight.grad)
+        self.assertEqual(copied[0].weight.grad.item(), 1.)
+        self.assertEqual(inputs.grad.item(), 5.)
+
+        del original
+        gc.collect()
+        self.assertEqual(copied(inputs).item(), 5.)
+        with self.assertRaisesRegex(ValueError, "already has"):
+            checkpoint_blocks(copied, ("0",))
+
     def test_checkpoint_recomputes_keyword_inputs_and_preserves_gradients(self):
         reference = torch.nn.Module()
         reference.block = KeywordBlock()

@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+import gc
 from math import isfinite
 from statistics import median
 from types import MethodType
 from typing import TYPE_CHECKING
-from weakref import WeakMethod
 
 from .gradient_audit import GradientAudit, audit_gradients
 from .one_batch import OneBatchRun
@@ -19,10 +19,21 @@ if TYPE_CHECKING:
 _MIB = 2**20
 
 
-def checkpoint_blocks(model: nn.Module, blocks: Iterable[str]) -> nn.Module:
-    """Enable non-reentrant checkpointing on named, recomputable submodules."""
+def _checkpointed_forward(module, *args, **kwargs):
     from torch.utils.checkpoint import checkpoint
 
+    original = module._batchmargin_original_forward
+    if not kwargs:
+        return checkpoint(original, *args, use_reentrant=False, preserve_rng_state=True)
+
+    def call(*values):
+        return original(*values[:len(args)], **dict(zip(kwargs, values[len(args):], strict=True)))
+
+    return checkpoint(call, *args, *kwargs.values(), use_reentrant=False, preserve_rng_state=True)
+
+
+def checkpoint_blocks(model: nn.Module, blocks: Iterable[str]) -> nn.Module:
+    """Enable non-reentrant checkpointing on named, recomputable submodules."""
     names = _block_names(blocks)
     modules = [model.get_submodule(name) for name in names]
     selected = {id(module) for module in modules}
@@ -31,28 +42,13 @@ def checkpoint_blocks(model: nn.Module, blocks: Iterable[str]) -> nn.Module:
     for module in modules:
         if any(child is not module and id(child) in selected for child in module.modules()):
             raise ValueError("Checkpoint blocks must not overlap.")
-        if getattr(module.forward, "_batchmargin_checkpoint", False):
+        if hasattr(module, "_batchmargin_original_forward"):
             raise ValueError("A selected block already has BatchMargin checkpointing enabled.")
 
-    def wrap(forward):
-        # Avoid retaining a module through its own bound forward method.
-        resolve = WeakMethod(forward) if isinstance(forward, MethodType) else lambda: forward
-
-        def checkpointed(*args, **kwargs):
-            original = resolve()
-            if not kwargs:
-                return checkpoint(original, *args, use_reentrant=False, preserve_rng_state=True)
-
-            def call(*values):
-                return original(*values[:len(args)], **dict(zip(kwargs, values[len(args):], strict=True)))
-
-            return checkpoint(call, *args, *kwargs.values(), use_reentrant=False, preserve_rng_state=True)
-
-        checkpointed._batchmargin_checkpoint = True
-        return checkpointed
-
     for module in modules:
-        module.forward = wrap(module.forward)
+        # deepcopy rebinds both bound methods to the copied module.
+        module._batchmargin_original_forward = module.forward
+        module.forward = MethodType(_checkpointed_forward, module)
     return model
 
 
@@ -233,6 +229,8 @@ def tune_checkpointing(
             return None, "gradient audit ran out of CUDA memory"
         finally:
             pending = None
+            # Drop the finished candidate's bound-method cycles before the next GPU audit.
+            gc.collect()
             torch.cuda.empty_cache()
         if not audit.passed:
             return audit, "gradient audit failed"

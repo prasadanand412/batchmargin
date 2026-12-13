@@ -28,7 +28,7 @@ class ParameterCheck:
 
 
 OneBatchStatus = Literal[
-    "completed", "non_finite_loss", "detached_loss", "no_parameter_gradients", "non_finite_gradients"
+    "completed", "non_finite_loss", "detached_loss", "no_parameter_gradients", "non_finite_gradients", "oom"
 ]
 
 
@@ -121,36 +121,14 @@ def check_one_batch(make_run: Callable[[], OneBatchRun], *, steps: int = 30) -> 
                 stop_reason = "detached_loss"
                 break
             loss.backward()
-            gradients = {
-                name: parameter.grad for name, parameter in parameters.items()
-                if parameter.grad is not None
-            }
-            if not gradients:
+            names, invalid = _gradient_status(parameters, torch)
+            if not names:
                 stop_reason = "no_parameter_gradients"
                 break
-            received.update(gradients)
-            invalid = set()
-            device_checks = {}
-            for name, gradient in gradients.items():
-                if gradient.is_sparse:
-                    gradient = gradient.coalesce().values()
-                elif gradient.layout != torch.strided:
-                    gradient = gradient.values()
-                finite = torch.isfinite(gradient).all()
-                if finite.device.type == "cpu":
-                    if not finite.item():
-                        invalid.add(name)
-                else:
-                    device_checks.setdefault(finite.device, []).append((name, finite))
-
-            # Transfer one vector of flags per device instead of synchronizing per gradient.
-            for checks in device_checks.values():
-                names, flags = zip(*checks, strict=True)
-                statuses = torch.stack(flags).tolist()
-                invalid.update(name for name, finite in zip(names, statuses, strict=True) if not finite)
+            received.update(names)
             if invalid:
                 stop_reason = "non_finite_gradients"
-                non_finite_parameters = tuple(name for name in gradients if name in invalid)
+                non_finite_parameters = invalid
                 break
             run.optimizer.step()
             completed += 1
@@ -166,3 +144,31 @@ def check_one_batch(make_run: Callable[[], OneBatchRun], *, steps: int = 30) -> 
         for name, parameter in parameters.items()
     )
     return OneBatchReport(tuple(losses), completed, checks, stop_reason, non_finite_parameters)
+
+
+def _gradient_status(parameters, torch):
+    names = []
+    invalid = set()
+    device_checks = {}
+    for name, parameter in parameters.items():
+        gradient = parameter.grad
+        if gradient is None:
+            continue
+        names.append(name)
+        if gradient.is_sparse:
+            gradient = gradient.coalesce().values()
+        elif gradient.layout != torch.strided:
+            gradient = gradient.values()
+        finite = torch.isfinite(gradient).all()
+        if finite.device.type == "cpu":
+            if not finite.item():
+                invalid.add(name)
+        else:
+            device_checks.setdefault(finite.device, []).append((name, finite))
+
+    # Transfer one vector of flags per device instead of synchronizing per gradient.
+    for checks in device_checks.values():
+        checked_names, flags = zip(*checks, strict=True)
+        statuses = torch.stack(flags).tolist()
+        invalid.update(name for name, finite in zip(checked_names, statuses, strict=True) if not finite)
+    return names, tuple(name for name in names if name in invalid)

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.1 · 2026-12-13
+
+### Fixed
+
+- Copies of checkpointed models use their own parameters for forward and backward passes.
+- The AdamW tuner rejects a candidate whose training-path check finds non-finite parameters or optimizer state. Finite numerical drift still appears as a warning.
+- Preflight starts the one-batch diagnostic within the configured cap and retries smaller batches with fresh training state on CUDA out-of-memory errors when the workload supports resizing. The report lists attempted batch sizes.
+- The one-batch diagnostic releases its references to previous gradients before the next forward pass.
+- Preflight clears the batch recommendation when every loader configuration fails. Python and the CLI now report the same failure reason.
+
 ## [0.10.0](https://github.com/prasadanand412/batchmargin/releases/tag/v0.10.0) · 2026-12-12
 
 ### Added

@@ -1,4 +1,5 @@
 import unittest
+from weakref import ref
 
 from batchmargin import OneBatchRun, check_one_batch
 
@@ -55,6 +56,21 @@ class OneBatchTests(unittest.TestCase):
     def test_one_observation_has_no_loss_change(self):
         report = check_one_batch(self.make_run, steps=1)
         self.assertIsNone(report.observed_loss_change)
+
+    def test_diagnostic_does_not_hold_previous_gradient_into_next_forward(self):
+        run = self.make_run()
+        parameter = run.model[0].weight
+        gradient_refs = []
+        run.optimizer.register_step_post_hook(lambda *_: gradient_refs.append(ref(parameter.grad)))
+
+        def loss():
+            self.assertIsNone(parameter.grad)
+            if gradient_refs:
+                self.assertIsNone(gradient_refs[-1]())
+            return run.loss()
+
+        report = check_one_batch(lambda: OneBatchRun(run.model, run.optimizer, loss), steps=3)
+        self.assertEqual(report.steps_completed, 3)
 
     def test_omitted_parameter_is_found_even_when_model_learns(self):
         report = check_one_batch(lambda: self.make_run(omit_first=True), steps=12)

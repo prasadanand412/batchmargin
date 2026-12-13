@@ -64,7 +64,8 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(kwargs["headroom_bytes"], 400)
             make_loader(config)
             make_step()
-            return LoaderReport(())
+            trial = ThroughputTrial(16, 1, "ok", 1., 99., 512)
+            return LoaderReport((LoaderResult(config, (LoaderTrial(trial, .01),)),))
 
         with patch("batchmargin.preflight.check_one_batch", return_value=check):
             with patch("batchmargin.preflight.find_batch_size", return_value=memory):
@@ -75,10 +76,46 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(timer.call_args.kwargs["budget_bytes"], 2300)
         self.assertEqual(timer.call_args.kwargs["headroom_bytes"], 400)
         self.assertEqual(report.recommended_batch, 16)
+        self.assertTrue(report.passed)
         self.assertEqual(report.throughput.best_batch, 64)
         workload.make_loader.assert_called_once_with(16, config)
         workload.make_loader_step.assert_called_once_with(16)
         self.assertIn("99.0 samples/s median (range 97.0–101.0)", report.summary())
+
+    def test_loader_failure_withdraws_batch_recommendation_and_matches_cli(self):
+        import json
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from batchmargin.cli import _show_preflight_report
+
+        workload = PreflightWorkload(Mock(), Mock(), Mock(), Mock())
+        config = LoaderConfig(0)
+        check = OneBatchReport((1., .5), 2, (), "completed")
+        reading = Reading(4, "verification", Probe("ok", 700, 850), 0.)
+        memory = Recommendation("cuda:0", 4, 4, 150, (reading,), 0.)
+        timed = ThroughputTrial(4, 1, "ok", 1., 100., 700)
+        throughput = ThroughputReport("cuda:0", (BatchThroughput(4, (timed,)),))
+        failed = ThroughputTrial(4, 1, "oom", None, None, None)
+        loader = LoaderReport((LoaderResult(config, (LoaderTrial(failed, None),)),))
+        with (
+            patch("batchmargin.preflight.check_one_batch", return_value=check),
+            patch("batchmargin.preflight.find_batch_size", return_value=memory),
+            patch("batchmargin.preflight.benchmark_throughput", return_value=throughput),
+            patch("batchmargin.preflight.benchmark_dataloader", return_value=loader),
+            patch("batchmargin.preflight.check_memory_growth") as verify,
+        ):
+            report = run_preflight(workload, [4], [config], cap=4, verify_steps=6)
+        verify.assert_not_called()
+        self.assertIs(report.loader, loader)
+        self.assertIs(report.throughput, throughput)
+        self.assertIsNone(report.recommended_batch)
+        self.assertFalse(report.passed)
+        self.assertIn("No loader configuration completed", report.stop_reason)
+        output = StringIO()
+        with redirect_stdout(output):
+            code = _show_preflight_report(report, "cuda:0", json_output=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(output.getvalue())["error"], report.stop_reason)
 
     def test_skips_loader_when_only_timed_batch_exceeds_vram_budget(self):
         workload = PreflightWorkload(Mock(), Mock(), Mock(), Mock())

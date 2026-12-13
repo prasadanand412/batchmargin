@@ -1,4 +1,5 @@
 from .gradient_audit import GradientAudit, GradientComparison, audit_gradients
+from .accumulation import AccumulationPlan, AccumulationResult, plan_accumulation
 from .shape_plan import ShapeRecommendation, VariableBatchPlan, plan_variable_batches
 from .shape_sampler import ShapeBatchSampler
 from .tail_padding import TailPaddingDecision, VerifiedTailPadding, verify_tail_padding
@@ -26,6 +27,9 @@ __all__ = [
     "GradientAudit",
     "GradientComparison",
     "audit_gradients",
+    "AccumulationPlan",
+    "AccumulationResult",
+    "plan_accumulation",
     "ShapeRecommendation",
     "VariableBatchPlan",
     "plan_variable_batches",

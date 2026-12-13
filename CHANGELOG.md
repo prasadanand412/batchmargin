@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.12.0 · 2026-12-13
+
+### Added
+
+- `plan_accumulation()` selects a microbatch at a fixed effective batch size under a peak reserved VRAM budget. It verifies gradients and registered buffers against an unsplit batch and supports uneven final microbatches and custom loss normalization.
+- The default mode compares throughput across supplied sizes. The opt-in `verified_fit` mode stops at the first fitting split that passes the audit.
+
+### Performance
+
+- Accumulation probes stop early when setup, forward, backward, or the optimizer update exceeds the reserved VRAM budget.
+- Verified-fit mode can compare reference gradients on CUDA for models without buffers or custom extra state. It falls back to CPU gradient storage if the CUDA comparison runs out of memory.
+
 ## 0.11.0 · 2026-12-13
 
 ### Added

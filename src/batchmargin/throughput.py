@@ -10,6 +10,13 @@ from typing import Callable, Hashable, Iterable, Literal, TypeVar
 _Candidate = TypeVar("_Candidate", bound=Hashable)
 
 
+class _ReservedBudgetExceeded(Exception):
+    def __init__(self, reserved_bytes: int, budget_bytes: int):
+        super().__init__(reserved_bytes, budget_bytes)
+        self.reserved_bytes = reserved_bytes
+        self.budget_bytes = budget_bytes
+
+
 @dataclass(frozen=True)
 class ThroughputTrial:
     batch_size: int
@@ -92,6 +99,7 @@ def _benchmark_trials(
     budget_bytes: int | None,
     headroom_bytes: int,
     counterbalance: bool = False,
+    clear_before: bool = True,
 ) -> tuple[str, dict[_Candidate, list[ThroughputTrial]]]:
     """Run one CUDA session for an ordered set of trial candidates."""
     if warmup_steps < 0 or measured_steps < 1 or repeats < 1:
@@ -116,7 +124,8 @@ def _benchmark_trials(
             torch.cuda.empty_cache()
             torch.cuda.synchronize(target)
 
-        clear()
+        if clear_before:
+            clear()
         for repeat in range(1, repeats + 1):
             turn = (repeat - 1) // 2 if counterbalance else repeat - 1
             offset = turn % len(candidates)
@@ -149,6 +158,9 @@ def _benchmark_trials(
                     trial = ThroughputTrial(
                         size, repeat, status, elapsed, size * measured_steps / elapsed, reserved, trial_budget
                     )
+                except _ReservedBudgetExceeded as exc:
+                    trial = ThroughputTrial(size, repeat, "over_budget", None, None,
+                                            exc.reserved_bytes, exc.budget_bytes)
                 except torch.cuda.OutOfMemoryError:
                     trial = ThroughputTrial(size, repeat, "oom", None, None, None, trial_budget)
                 finally:

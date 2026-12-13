@@ -420,6 +420,32 @@ Use `--verify-steps 30` to add a fixed-batch memory-growth check after preflight
 
 ## Check gradient accumulation
 
+`plan_accumulation()` times different microbatch sizes at a fixed effective batch size. Each timed step processes the entire effective batch and performs one optimizer update. The planner tries candidates in throughput order and recommends the first one that fits the reserved VRAM budget and matches the unsplit batch's gradients and registered buffers.
+
+```python
+from batchmargin import plan_accumulation
+from torch.nn.functional import cross_entropy
+
+def loss_sum(model, start, stop):
+    logits = model(images[start:stop])
+    return cross_entropy(logits, labels[start:stop], reduction="sum")
+
+plan = plan_accumulation(
+    make_state,  # Create a fresh model and optimizer on the selected device.
+    loss_sum,
+    effective_batch_size=len(images),
+    microbatch_sizes=(8, 16, 24, 32),
+    budget_bytes=2_450 * 2**20,
+)
+print(plan.summary())
+```
+
+The callback operates on a fixed batch and returns a summed loss numerator. Each slice, including a shorter final microbatch, is divided by the same denominator. For a weighted mean or token-level loss, pass the full batch's sum of weights or number of valid tokens as `normalization_weight`. Use the same model mode and deterministic inputs during verification. Batch-dependent layers and stochastic operations can make the split and unsplit paths differ. The full batch must fit on the device for the audit, even when it exceeds the requested training budget. The planner returns no recommendation if the full-batch audit runs out of memory.
+
+Use `mode="verified_fit"` for a shorter search. It starts at the largest supplied candidate and favors a candidate at most half as large after a memory failure. It stops at the first candidate that fits and passes the gradient and buffer audit. It uses one optimizer update per probe by default. Set `probe_steps` to check more updates per candidate. The default throughput mode still times all candidate sizes. Both modes stop an over-budget trial after setup, a microbatch forward or backward pass, or the optimizer update. These checks observe PyTorch allocator peaks and may see a transient overshoot before stopping.
+
+Verified-fit mode can compare gradients on the GPU for models without registered buffers or custom extra state. This uses extra VRAM during the audit and falls back to the two-model audit with CPU gradient storage on CUDA OOM.
+
 Run the [synthetic weighted-loss demo](20-weighted-loss-gradient-audit.ipynb) on CPU. It reproduces a gradient mismatch with two equal-size chunks whose class weights differ.
 
 `audit_gradients()` compares your full-batch backward pass with your own microbatch implementation from the same initial model state. It names the parameters whose gradients differ or go missing. It works on CPU or CUDA, so you can use a small reference batch that fits on your machine.
@@ -451,6 +477,49 @@ Use the same deterministic examples for both paths and pick tolerances appropria
 On an RTX 5060 Laptop GPU, a synthetic FP32 CNN with seven 128×128 images peaked at 50.3 MiB for the full batch and 28.8 MiB for a 4+3 split. Gradients matched within the default tolerances with correct weighting. The equal-weighted version used the same peak and failed the gradient check.
 
 ## Benchmarks
+
+### Accumulation planning and BF16 layout on the RTX 5060
+
+The planner tested a fixed effective batch of 64 on an 87.5M-parameter DENTEX ViT with fused AdamW and strict FP32. At a 2,450 MiB cap, four microbatches of 16 matched all 152 parameter gradients. They ran at 179.4 images/s and 2,332 MiB peak reserved VRAM. The unsplit batch ran at 184.9 images/s and peaked at 4,004 MiB reserved. The split cut reserved VRAM by 41.8% at a 3.0% throughput cost.
+
+At a 3,300 MiB cap, the optimized `verified_fit` path chose two microbatches of 32 in all three trials and matched all 152 gradients. Tuning took a median of 4.69 seconds, with a range of 4.65–5.18 seconds, down from 9.89 seconds in the earlier verified-fit run.
+
+A separate precision run on the same checkpoint found that BF16 with two microbatches of 32 increased throughput from 173.1 to 474.3 images/s and reduced peak reserved VRAM from 3,008 to 2,658 MiB. The split's worst relative gradient error against unsplit BF16 was 0.33%, within that run's 5% relative L2 and 0.995 minimum cosine thresholds.
+
+We then compared layouts at BF16, two microbatches of 32, and the same 3,300 MiB cap. Each layout ran six alternating paired trials. The channels-last run repacked the patch projection's AdamW moment tensors to match the weight strides and verified that the stored values stayed identical.
+
+| BF16 layout | Median images/s | Trial range (images/s) | Peak allocated / reserved VRAM | Gradients within layout tolerance |
+| --- | ---: | ---: | ---: | ---: |
+| Contiguous | 469.4 | 467.9–475.1 | 2,363.3 / 2,658 MiB | Reference |
+| Channels-last | 475.8 | 457.4–478.3 | 2,359.5 / 2,640 MiB | 150/152 |
+
+Channels-last had a 1.4% median paired throughput gain with overlapping trial ranges. The classifier head's weight and bias exceeded the layout check's `rtol=1e-4` and `atol=1e-6`. We kept BF16 contiguous at two microbatches of 32 for this ViT. These short runs did not measure held-out quality.
+
+### Accumulation on Fashion-MNIST and Red Wine Quality
+
+On the RTX 5060 Laptop GPU, we used strict FP32, AdamW, and the same fixed, labeled [Fashion-MNIST](https://www.kaggle.com/datasets/zalando-research/fashionmnist) and [Red Wine Quality](https://www.kaggle.com/datasets/uciml/red-wine-quality-cortez-et-al-2009) batches as the earlier precision tests. The effective batch was 64 images for the CNN and 128 rows for the MLP. Every split performed one optimizer update per effective batch. Training throughput was measured with two warmup and 12 timed updates per trial, four trials per sweep, and three sweeps.
+
+With BatchNorm in training mode and a 512 MiB reserved VRAM budget, both planner modes picked the full batch. The full batch matched all 10 gradient tensors for each model. In separate audits, half-size splits matched only 2 of 10 tensors and quarter-size splits matched 1 of 10. Training-mode BatchNorm uses each microbatch's own statistics.
+
+| Workload | Selected microbatch | Verified-fit time | Full sweep time | Median throughput | Peak allocated / reserved VRAM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fashion-MNIST CNN | 64 | 0.279 s | 3.338 s | 12,618 images/s | 108.7 / 132 MiB |
+| Red Wine Quality MLP | 128 | 0.266 s | 2.872 s | 36,320 rows/s | 65.1 / 66 MiB |
+
+Putting only BatchNorm in eval mode kept its running statistics fixed while its affine parameters still trained. All tested splits then matched all 10 gradient tensors and the registered buffers. The full batch remained fastest on both workloads.
+
+| Workload | Microbatch | Single-split verify time | Median throughput | Peak allocated / reserved VRAM |
+| --- | ---: | ---: | ---: | ---: |
+| Fashion-MNIST CNN | 64 | 0.234 s | 21,190 images/s | 108.7 / 132 MiB |
+| Fashion-MNIST CNN | 32 | 0.238 s | 12,138 images/s | 87.1 / 102 MiB |
+| Fashion-MNIST CNN | 16 | 0.245 s | 6,645 images/s | 75.7 / 88 MiB |
+| Red Wine Quality MLP | 128 | 0.238 s | 47,188 rows/s | 65.1 / 66 MiB |
+| Red Wine Quality MLP | 64 | 0.237 s | 26,842 rows/s | 65.0 / 66 MiB |
+| Red Wine Quality MLP | 32 | 0.242 s | 13,685 rows/s | 64.9 / 66 MiB |
+
+The three-candidate sweeps with BatchNorm in eval mode took a median of 2.46 s on Fashion-MNIST and 2.47 s on Red Wine Quality. The first Fashion-MNIST sweep took 9.07 s.
+
+At a tighter **110 MiB reserved VRAM budget**, Fashion-MNIST with BatchNorm still in eval mode selected **two microbatches of 32** in all three verified-fit runs. All 10 gradient tensors and the registered buffers matched. Median tuning time was **0.364 s**, including the audit. The first run took 5.27 s. For steady-state timing at a higher budget, batch 64 ran at 18,677 images/s with 108.7 / 132 MiB peak allocated / reserved. The split ran at 12,509 images/s with 87.1 / 102 MiB. It saved 30 MiB of reserved VRAM (23%) at a median paired throughput cost of 33%. The short fixed-batch tests did not measure held-out quality.
 
 ### Paired AdamW tuning on a ViT
 

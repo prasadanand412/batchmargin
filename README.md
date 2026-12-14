@@ -306,23 +306,28 @@ A switch also requires at least two complete paired timing rounds. Each pair com
 `tune_checkpointing()` tests checkpointing off and the named block setups you supply. It recommends the fastest measured setup that stays below your PyTorch peak reserved VRAM budget in every timing trial and passes a gradient and registered-buffer check. Use a fresh-state factory with a representative fixed batch, like the factory for the AdamW tuner.
 
 ```python
+import torch
 from batchmargin import checkpoint_blocks, tune_checkpointing
+
+blocks = tuple(f"encoder.layers.encoder_layer_{i}" for i in range(0, 12, 2))
+save_ops = (torch.ops.aten.mm.default, torch.ops.aten.addmm.default)
 
 report = tune_checkpointing(
     make_run,
-    {
-        "first-four": tuple(f"encoder.layers.encoder_layer_{i}" for i in range(4)),
-        "all-twelve": tuple(f"encoder.layers.encoder_layer_{i}" for i in range(12)),
-    },
+    {"whole-block": blocks, "selective": blocks},
+    selective_ops={"selective": save_ops},
     batch_size=32,
-    budget_bytes=1800 * 2**20,
+    budget_bytes=3000 * 2**20,
 )
 print(report.summary())
 
 # Apply the measured setup to the model you actually train.
-if report.recommended is not None:
-    checkpoint_blocks(training_model, report.recommended.blocks)
+choice = report.recommended
+if choice is not None:
+    checkpoint_blocks(training_model, choice.blocks, save_ops=choice.save_ops or None)
 ```
+
+Selective checkpointing is opt-in. Supply specific `torch.ops` overloads in `selective_ops` for named candidates. PyTorch saves those operation outputs and can recompute the other operations in the selected blocks. It needs a PyTorch version with [selective checkpointing support](https://docs.pytorch.org/docs/stable/checkpoint.html#torch.utils.checkpoint.create_selective_checkpoint_contexts). Leave out `selective_ops` for whole-block checkpointing. The report's `save_ops` tuple records the policy to apply to your training model.
 
 Use names from `model.named_modules()` for your own architecture. Choose blocks that can safely run twice during forward and backward. The check covers gradients and registered buffers on the supplied batch. The cap covers the selected GPU's PyTorch allocator peaks during setup, warmup, and timing.
 
@@ -549,6 +554,19 @@ The same 87.5M-parameter ViT and RTX 5060 used labeled DENTEX batches, fused Ada
 At batch 32, checkpointing saved 845 MiB allocated and 944 MiB reserved at an 18% throughput cost. Each mode ran six trials at batches 16 and 32, and eight trials at batch 8.
 
 A separate two-trial run of the public tuner at batch 32 and a 1,800 MiB budget selected all twelve blocks at 1,700 MiB reserved. Off and the first-four setup peaked at 2,644 and 2,200 MiB reserved, respectively.
+
+### Selective checkpointing on the 320 × 320 DENTEX ViT
+
+On an RTX 5060 Laptop GPU, we ran the 87.5M-parameter ViT with BF16 autocast, contiguous layout, fused AdamW, and effective batch 64. The selective policy checkpointed every other encoder block and saved the efficient attention kernel, matrix multiplication, and linear projection outputs. These runs compared two separate training-loop configurations with a 3,000 MiB reserved VRAM cap.
+
+| Configuration | Median images/s | Trial range (images/s) | Peak allocated / reserved VRAM |
+| --- | ---: | ---: | ---: |
+| Plain 4 × 16 | 292.6 | 275.6–297.8 | 2,189.1 / 2,374 MiB |
+| Selective 2 × 32 | 298.1 | 290.1–306.3 | 2,562.3 / 2,896 MiB |
+
+Each mode ran four trials with 48 timed optimizer updates on reshuffled batches from 256 labeled DENTEX images. Selective won all four pairs with a median paired gain of 3.2%. The throughput ranges overlapped. Neither mode exceeded the cap or hit CUDA OOM. In a separate BF16 replay at update 52, turning selective checkpointing on at the same weights, batch and 2 × 32 split matched all 152 gradient tensors exactly.
+
+For held-out quality, five matched seed pairs ran 80 successful updates per configuration and evaluated final checkpoints in FP32 on the same 138-image holdout. Both averaged 48.405% macro AP. The paired 95% confidence interval for selective minus plain was −0.025 to +0.025 percentage points, within the preset ±1 point margin. Peak reserved VRAM in this separate quality run was 2,374 MiB for plain and 2,824 MiB for selective, with all ten runs completing.
 
 ### Channels-last training on the heavier DENTEX CNN
 

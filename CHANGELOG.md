@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.0 · 2026-12-14
+
+### Added
+
+- `tune_checkpointing()` accepts opt-in `selective_ops` for named candidates. PyTorch saves the specified operation outputs and can recompute the remaining operations inside the selected blocks.
+- `checkpoint_blocks()` accepts `save_ops` so training code can apply the recommended selective policy. The tuner still requires every timing trial to fit the reserved VRAM budget and requires the gradient and registered-buffer audit to pass.
+
+### Benchmarks
+
+- On an RTX 5060 Laptop GPU, selective 2 × 32 was 3.2% faster in paired trials than plain 4 × 16 on the 320 × 320 DENTEX ViT, with overlapping timing ranges. A separate five-seed held-out test met the ±1 percentage point macro AP margin at update 80.
+
 ## 0.12.0 · 2026-12-13
 
 ### Added

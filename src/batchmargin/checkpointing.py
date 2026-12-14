@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from functools import partial
 import gc
 from math import isfinite
 from statistics import median
@@ -14,6 +15,7 @@ from .throughput import ThroughputTrial, _benchmark_trials
 
 if TYPE_CHECKING:
     from torch import nn
+    from torch._ops import OpOverload
 
 
 _MIB = 2**20
@@ -23,18 +25,49 @@ def _checkpointed_forward(module, *args, **kwargs):
     from torch.utils.checkpoint import checkpoint
 
     original = module._batchmargin_original_forward
+    context_fn = getattr(module, "_batchmargin_checkpoint_context", None)
+    options = {} if context_fn is None else {"context_fn": context_fn}
     if not kwargs:
-        return checkpoint(original, *args, use_reentrant=False, preserve_rng_state=True)
+        return checkpoint(original, *args, use_reentrant=False, preserve_rng_state=True, **options)
 
     def call(*values):
         return original(*values[:len(args)], **dict(zip(kwargs, values[len(args):], strict=True)))
 
-    return checkpoint(call, *args, *kwargs.values(), use_reentrant=False, preserve_rng_state=True)
+    return checkpoint(call, *args, *kwargs.values(), use_reentrant=False, preserve_rng_state=True, **options)
 
 
-def checkpoint_blocks(model: nn.Module, blocks: Iterable[str]) -> nn.Module:
-    """Enable non-reentrant checkpointing on named, recomputable submodules."""
+def _selective_context(save_ops):
+    from torch._ops import OpOverload
+
+    try:
+        from torch.utils.checkpoint import create_selective_checkpoint_contexts
+    except ImportError as exc:
+        raise RuntimeError("Selective checkpointing needs PyTorch with create_selective_checkpoint_contexts.") from exc
+
+    ops = tuple(save_ops)
+    if not ops or any(not isinstance(op, OpOverload) for op in ops):
+        raise ValueError("save_ops must contain specific PyTorch operator overloads, such as torch.ops.aten.mm.default.")
+    if len(set(ops)) != len(ops):
+        raise ValueError("save_ops must not contain duplicates.")
+    # PyTorch accepts a list of overloads and constructs a fresh cache per forward.
+    return ops, partial(create_selective_checkpoint_contexts, list(ops))
+
+
+def checkpoint_blocks(
+    model: nn.Module,
+    blocks: Iterable[str],
+    *,
+    save_ops: Iterable[OpOverload] | None = None,
+) -> nn.Module:
+    """Checkpoint named submodules, optionally saving selected operation outputs."""
     names = _block_names(blocks)
+    if save_ops is not None and not names:
+        raise ValueError("Selective checkpointing needs at least one block.")
+    _, context_fn = ((), None) if save_ops is None else _selective_context(save_ops)
+    return _install_checkpointing(model, names, context_fn)
+
+
+def _install_checkpointing(model, names, context_fn):
     modules = [model.get_submodule(name) for name in names]
     selected = {id(module) for module in modules}
     if len(selected) != len(modules):
@@ -48,6 +81,7 @@ def checkpoint_blocks(model: nn.Module, blocks: Iterable[str]) -> nn.Module:
     for module in modules:
         # deepcopy rebinds both bound methods to the copied module.
         module._batchmargin_original_forward = module.forward
+        module._batchmargin_checkpoint_context = context_fn
         module.forward = MethodType(_checkpointed_forward, module)
     return model
 
@@ -71,6 +105,7 @@ class CheckpointResult:
     fits_budget: bool
     gradient_audit: GradientAudit | None
     verification_issue: str | None
+    save_ops: tuple[OpOverload, ...] = ()
 
     @property
     def gradients_match(self) -> bool:
@@ -104,8 +139,9 @@ class CheckpointTuningReport:
             rate = row.median_samples_per_second
             rate_text = f"{rate:.1f}" if rate is not None else "unavailable"
             status = "gradients matched" if row.gradients_match else row.verification_issue
+            name = f"{row.name} (selective)" if row.save_ops else row.name
             lines.append(
-                f"{row.name} | {rate_text} | {memory(row.peak_allocated_bytes)} / "
+                f"{name} | {rate_text} | {memory(row.peak_allocated_bytes)} / "
                 f"{memory(row.peak_reserved_bytes)} | {status}"
             )
         if self.recommended is None:
@@ -130,6 +166,7 @@ def tune_checkpointing(
     atol: float = 1e-6,
     seed: int = 42,
     make_audit_run: Callable[[], OneBatchRun] | None = None,
+    selective_ops: Mapping[str, Iterable[OpOverload]] | None = None,
 ) -> CheckpointTuningReport:
     """Pick the fastest audited setup below a peak PyTorch reserved-VRAM cap.
 
@@ -141,6 +178,8 @@ def tune_checkpointing(
     Use make_audit_run for a smaller reproducible batch with the same model
     and loss when the uncheckpointed training batch cannot run. Both audit
     paths use that factory. Timing and the VRAM cap still use make_run.
+    Opt in to selective checkpointing by mapping named candidates to the
+    operator overloads whose outputs they should save during forward.
     """
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("batch_size must be a positive integer.")
@@ -157,6 +196,11 @@ def tune_checkpointing(
     if not all(isfinite(value) and value >= 0 for value in (rtol, atol)):
         raise ValueError("rtol and atol must be finite and nonnegative.")
     setups = {"off": (), **{name: _block_names(blocks) for name, blocks in candidates.items()}}
+    policies = {}
+    for name, ops in (selective_ops or {}).items():
+        if name == "off" or not setups.get(name):
+            raise ValueError("selective_ops must refer to a named candidate with at least one block.")
+        policies[name] = _selective_context(ops)
     audit_factory = make_run if make_audit_run is None else make_audit_run
 
     import torch
@@ -187,7 +231,7 @@ def tune_checkpointing(
         peaks[name].append(None)
         run = fresh_run(make_run)
         if setups[name]:
-            checkpoint_blocks(run.model, setups[name])
+            _install_checkpointing(run.model, setups[name], policies.get(name, ((), None))[1])
         calls = 0
 
         def step():
@@ -201,7 +245,7 @@ def tune_checkpointing(
 
         return step
 
-    def verify(blocks):
+    def verify(blocks, context_fn):
         pending = None
         reference_buffers = {}
         buffer_issue = None
@@ -217,7 +261,7 @@ def tune_checkpointing(
             nonlocal pending, buffer_issue
             run, pending = pending, None
             if selected:
-                checkpoint_blocks(model, selected)
+                _install_checkpointing(model, selected, context_fn)
             run.loss().backward()
             buffers = {name: value.detach().to("cpu", copy=True) for name, value in model.named_buffers()}
             if reference:
@@ -261,12 +305,13 @@ def tune_checkpointing(
             reserved = max((peak[1] for peak in measured), default=None)
             completed = len(measured) == repeats
             fits = completed and reserved is not None and reserved <= budget_bytes
+            ops, context_fn = policies.get(name, ((), None))
             if fits:
-                audit, issue = verify(blocks)
+                audit, issue = verify(blocks, context_fn)
             else:
                 audit = None
                 issue = "over reserved VRAM budget" if completed else "timing trial ran out of CUDA memory"
-            results.append(CheckpointResult(name, blocks, rows, allocated, reserved, fits, audit, issue))
+            results.append(CheckpointResult(name, blocks, rows, allocated, reserved, fits, audit, issue, ops))
 
     eligible = [row for row in results if row.fits_budget and row.gradients_match]
     recommendation = max(eligible, key=lambda row: row.median_samples_per_second, default=None)

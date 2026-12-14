@@ -66,6 +66,54 @@ class CheckpointingTests(unittest.TestCase):
         self.assertEqual(candidate.block.calls, 2)
         torch.testing.assert_close(original.grad, replay.grad, rtol=0, atol=0)
 
+    def test_selective_checkpoint_saves_requested_op_and_preserves_keyword_gradients(self):
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class CountSin(TorchDispatchMode):
+            calls = 0
+
+            def __torch_dispatch__(self, op, types, args=(), kwargs=None):
+                if op == torch.ops.aten.sin.default:
+                    self.calls += 1
+                return op(*args, **(kwargs or {}))
+
+        class ActivationBlock(torch.nn.Module):
+            def forward(self, *, inputs):
+                return inputs.sin().square()
+
+        model = torch.nn.Sequential(ActivationBlock())
+
+        def backward(candidate):
+            x = torch.tensor([.2, .8], requires_grad=True)
+            with CountSin() as count:
+                candidate[0](inputs=x).sum().backward()
+            return x.grad, count.calls
+
+        reference, _ = backward(model)
+        whole = checkpoint_blocks(deepcopy(model), ("0",))
+        selective = checkpoint_blocks(deepcopy(model), ("0",), save_ops=(torch.ops.aten.sin.default,))
+        selective = deepcopy(selective)
+        whole_gradient, whole_calls = backward(whole)
+        selective_gradient, selective_calls = backward(selective)
+
+        torch.testing.assert_close(whole_gradient, reference, rtol=0, atol=0)
+        torch.testing.assert_close(selective_gradient, reference, rtol=0, atol=0)
+        self.assertEqual((whole_calls, selective_calls), (2, 1))
+
+    def test_rejects_bad_selective_policy_before_mutating_a_block(self):
+        model = torch.nn.Sequential(torch.nn.Tanh())
+        original = model[0].forward
+        for ops in ((), (torch.ops.aten.tanh,), ("aten.tanh.default",),
+                    (torch.ops.aten.tanh.default, torch.ops.aten.tanh.default)):
+            with self.subTest(ops=ops), self.assertRaisesRegex(ValueError, "save_ops"):
+                checkpoint_blocks(model, ("0",), save_ops=ops)
+            self.assertEqual(model[0].forward, original)
+        with self.assertRaisesRegex(ValueError, "named candidate"):
+            tune_checkpointing(
+                None, {"blocks": ("0",)}, batch_size=4, budget_bytes=200,
+                selective_ops={"off": (torch.ops.aten.tanh.default,)},
+            )
+
     def test_checkpoint_rejects_overlapping_blocks_before_mutating_them(self):
         model = torch.nn.Sequential(torch.nn.Sequential(torch.nn.ReLU()))
         original = model[0].forward
@@ -127,7 +175,10 @@ class CheckpointingTests(unittest.TestCase):
             return OneBatchRun(model, optimizer, lambda: model(inputs).square().mean())
 
         def measured_trials(factory, setups, batch_for, **settings):
-            measurements = {"off": (300, 160), "safe": (150, 100), "stateful": (180, 120), "slow": (160, 90)}
+            measurements = {
+                "off": (300, 160), "safe": (150, 100), "stateful": (180, 120),
+                "slow": (160, 90), "over": (250, 130),
+            }
             result = {}
             for name in setups:
                 reserved, rate = measurements[name]
@@ -138,7 +189,10 @@ class CheckpointingTests(unittest.TestCase):
 
         with patch("batchmargin.checkpointing._benchmark_trials", side_effect=measured_trials):
             report = tune_checkpointing(
-                make_run, {"safe": ("0",), "stateful": ("2",), "slow": ("1",)},
+                make_run, {"safe": ("0",), "stateful": ("2",), "slow": ("1",), "over": ("1",)},
+                selective_ops={
+                    "safe": (torch.ops.aten.addmm.default,), "over": (torch.ops.aten.tanh.default,),
+                },
                 batch_size=4, budget_bytes=200, warmup_steps=0, measured_steps=1, repeats=1,
             )
         rows = {row.name: row for row in report.results}
@@ -146,6 +200,10 @@ class CheckpointingTests(unittest.TestCase):
         self.assertFalse(rows["off"].fits_budget)
         self.assertIsNone(rows["off"].gradient_audit)
         self.assertTrue(rows["safe"].gradients_match)
+        self.assertEqual(rows["safe"].save_ops, (torch.ops.aten.addmm.default,))
+        self.assertIn("safe (selective)", report.summary())
+        self.assertFalse(rows["over"].fits_budget)
+        self.assertIsNone(rows["over"].gradient_audit)
         self.assertTrue(rows["slow"].gradients_match)
         self.assertTrue(rows["stateful"].gradient_audit.passed)
         self.assertIn("buffers differ", rows["stateful"].verification_issue)

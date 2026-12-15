@@ -69,7 +69,7 @@ class TrainingMemoryProfile:
         return "\n".join(lines)
 
 
-def _known_storage(run, torch, target):
+def _storage_counter(torch, target):
     shared_storages: set[int] = set()
     containers: set[int] = set()
 
@@ -91,6 +91,11 @@ def _known_storage(run, torch, target):
             return sum(count(item) for item in items)
         return 0
 
+    return count
+
+
+def _known_storage(run, torch, target):
+    count = _storage_counter(torch, target)
     return KnownStorage(
         sum(count(parameter) for parameter in run.model.parameters()),
         sum(count(buffer) for buffer in run.model.buffers()),

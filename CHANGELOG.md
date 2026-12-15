@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.14.0 · 2026-12-15
+
+### Added
+
+- `tune_adamw8bit()` compares PyTorch fused AdamW with bitsandbytes AdamW8bit through the optional `8bit` extra. It reports throughput, peak allocated and reserved VRAM, and GPU optimizer-state storage.
+- An 8-bit recommendation requires fused to exceed the reserved VRAM budget, AdamW8bit to fit with quantized CUDA state, and a five-seed held-out macro AP comparison with equal update counts and a paired 95% interval within ±1 percentage point.
+- Pass `hybrid=True` to try 8-bit optimizer state for the twelve largest eligible tensors and fused AdamW for the rest. The hybrid is tried before full 8-bit and must pass the same VRAM and held-out macro AP gates. The recommendation can recreate its optimizer policy.
+
+### Benchmarks
+
+- On an RTX 5060 Laptop GPU, 8-bit AdamW cut optimizer-state storage by 74.5% and reserved VRAM by 580 MiB on the 320 × 320 BF16 DENTEX ViT. It was 7.7% slower in paired trials. A separate held-out comparison met the AP margin at update 80.
+- In longer paired trials, the twelve-tensor hybrid used 2,834 MiB reserved under the 3,000 MiB cap and ran 1.9% slower than fused AdamW by median paired difference. Its paired held-out macro AP interval was −0.16 to +0.42 percentage points at update 80.
+
 ## 0.13.0 · 2026-12-14
 
 ### Added

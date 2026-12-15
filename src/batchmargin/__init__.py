@@ -11,6 +11,7 @@ from .dataloader import LoaderConfig, LoaderDiagnosis, LoaderReport, LoaderResul
 from .prefetch import prefetch_to_device
 from .image_cache import DecodedImageCache
 from .adamw import AdamWPairedSpeed, AdamWResult, AdamWTuningReport, tune_adamw
+from .adamw8bit import AdamW8bitQuality, AdamW8bitResult, AdamW8bitReport, tune_adamw8bit
 from .checkpointing import CheckpointResult, CheckpointTuningReport, checkpoint_blocks, tune_checkpointing
 from .layout import LayoutResult, LayoutTuningReport, tune_layout
 from .precision import PrecisionQuality, PrecisionResult, PrecisionTrial, PrecisionTuningReport, precision_settings, tune_precision
@@ -68,6 +69,10 @@ __all__ = [
     "AdamWPairedSpeed",
     "AdamWTuningReport",
     "tune_adamw",
+    "AdamW8bitQuality",
+    "AdamW8bitResult",
+    "AdamW8bitReport",
+    "tune_adamw8bit",
     "CheckpointResult",
     "CheckpointTuningReport",
     "checkpoint_blocks",

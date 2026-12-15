@@ -17,11 +17,15 @@ class _ReservedBudgetExceeded(Exception):
         self.budget_bytes = budget_bytes
 
 
+class _TrialUnavailable(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class ThroughputTrial:
     batch_size: int
     repeat: int
-    status: Literal["ok", "oom", "over_budget"]
+    status: Literal["ok", "oom", "over_budget", "unavailable"]
     seconds: float | None
     samples_per_second: float | None
     peak_reserved_bytes: int | None
@@ -161,6 +165,8 @@ def _benchmark_trials(
                 except _ReservedBudgetExceeded as exc:
                     trial = ThroughputTrial(size, repeat, "over_budget", None, None,
                                             exc.reserved_bytes, exc.budget_bytes)
+                except _TrialUnavailable:
+                    trial = ThroughputTrial(size, repeat, "unavailable", None, None, None, trial_budget)
                 except torch.cuda.OutOfMemoryError:
                     trial = ThroughputTrial(size, repeat, "oom", None, None, None, trial_budget)
                 finally:

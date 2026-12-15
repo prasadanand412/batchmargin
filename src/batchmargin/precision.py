@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from math import isfinite, sqrt
+from math import isfinite
 import random
-from statistics import mean, median, stdev
+from statistics import median
 from typing import TYPE_CHECKING, Callable, Iterator, Literal
 
+from ._quality import paired_quality_interval
 from .one_batch import OneBatchRun
 from .throughput import _benchmark_trials
 
@@ -15,7 +16,6 @@ if TYPE_CHECKING:
 
 PrecisionMode = Literal["fp32", "tf32", "bf16", "fp16"]
 _MODES: tuple[PrecisionMode, ...] = ("fp32", "tf32", "bf16", "fp16")
-_T95_FOUR_DF = 2.7764451051977987
 
 
 @contextmanager
@@ -137,17 +137,8 @@ def _compare_quality(evaluate, mode, seeds, margin):
                 raise ValueError("Held-out scores must be finite and between 0 and 1.")
             values.append(value)
         rows.append((seed, *values))
-    differences = [candidate - reference for _, reference, candidate in rows]
-    center = mean(differences)
-    radius = _T95_FOUR_DF * stdev(differences) / sqrt(len(rows))
-    low, high = center - radius, center + radius
-    if low >= -margin and high <= margin:
-        status = "within_margin"
-    elif high < -margin or low > margin:
-        status = "outside_margin"
-    else:
-        status = "inconclusive"
-    return PrecisionQuality(mode, margin, tuple(rows), (low, high), status)
+    interval, status = paired_quality_interval(rows, margin)
+    return PrecisionQuality(mode, margin, tuple(rows), interval, status)
 
 
 def _snapshot_retry_state(model, target, torch):

@@ -301,6 +301,60 @@ The optimizer replay feeds the same baseline gradients to each variant and compa
 
 A switch also requires at least two complete paired timing rounds. Each pair compares the candidate and baseline in the same repeat, with order balanced across repeats. By default, the candidate must be at least 5% faster in two thirds of pairs. Set `min_speedup` to change the required fractional gain, or `repeats=6` to run each order once. The report shows the median paired gain and win count.
 
+### Try 8-bit AdamW under a VRAM budget
+
+Install the optional backend with `python -m pip install "batchmargin[8bit]"`. `tune_adamw8bit()` compares PyTorch fused AdamW with non-paged bitsandbytes AdamW8bit. Both callbacks receive an optimizer factory so you can reuse your own model, training loop, accumulation, and evaluation.
+
+```python
+from batchmargin import tune_adamw8bit
+
+
+def make_step(build_optimizer):
+    model = fresh_model().to("cuda:0")
+    optimizer = build_optimizer(model.parameters(), lr=1e-3)
+    batches = iter(make_representative_batches())
+    return lambda: train_one_update(model, optimizer, next(batches))
+
+
+def evaluate_ap(build_optimizer, seed):
+    model = fresh_model(seed=seed).to("cuda:0")
+    optimizer = build_optimizer(model.parameters(), lr=1e-3)
+    train_for_fixed_updates(model, optimizer, seed=seed)
+    return held_out_macro_ap(model)
+
+
+report = tune_adamw8bit(
+    make_step,
+    batch_size=64,  # Examples per optimizer update, including accumulation.
+    budget_bytes=3000 * 2**20,
+    evaluate_ap=evaluate_ap,
+)
+print(report.summary())
+```
+
+The functions for training and evaluation in this example belong to your project. The timed callback must have enough batches for warmup and measurement. Use the same checkpoint, examples, augmentation, optimizer arguments and evaluation split within each pair. The quality callback returns macro AP on a 0–1 scale. The report measures peak PyTorch reserved VRAM including setup and warmup, and unique GPU optimizer tensor storage after warmup. A timing trial may run above the target so its peak can be measured.
+
+A switch requires fused to exceed the budget in every completed repeat and 8-bit to fit in every repeat with actual 8-bit CUDA state. It also requires equal optimizer update counts for each of five matched seeds and a paired 95% macro AP interval entirely within ±1 percentage point. If the report recommends `8bit`, create your training optimizer with `bitsandbytes.optim.AdamW8bit(model.parameters(), lr=1e-3, is_paged=False)` using the same optimizer arguments you tested.
+
+#### Try a hybrid AdamW policy
+
+Pass `hybrid=True` to try `hybrid-12` first. This keeps the twelve largest trainable tensors eligible for 8-bit AdamW (at least 4,096 elements each) in non-paged bitsandbytes state and runs fused AdamW on the remaining tensors. If the hybrid cannot complete the timing trials under budget or pass the held-out check, the tuner can still evaluate full 8-bit AdamW. A switch still requires fused AdamW to exceed the peak reserved budget in every trial.
+
+```python
+report = tune_adamw8bit(
+    make_step,
+    batch_size=64,
+    budget_bytes=3000 * 2**20,
+    evaluate_ap=evaluate_ap,
+    hybrid=True,
+)
+print(report.summary())
+if (choice := report.recommended) is not None:
+    optimizer = choice.make_optimizer(training_model.parameters(), lr=1e-3)
+```
+
+Use a flat parameter iterable and the same common AdamW arguments (`lr`, `betas`, `eps`, and `weight_decay`) in the timing, AP, and application paths. Recreate the model with the same parameter order to resume a hybrid optimizer checkpoint. Its state dictionary contains a fused and an 8-bit optimizer state. The quality report includes each evaluated candidate and verifies equal update counts across matched seeds.
+
 ## Tune activation checkpointing
 
 `tune_checkpointing()` tests checkpointing off and the named block setups you supply. It recommends the fastest measured setup that stays below your PyTorch peak reserved VRAM budget in every timing trial and passes a gradient and registered-buffer check. Use a fresh-state factory with a representative fixed batch, like the factory for the AdamW tuner.
@@ -537,6 +591,31 @@ An 87.5M-parameter Vision Transformer on an RTX 5060 Laptop GPU used one fixed b
 | Fused | 127.4 | +24.9% | 5/6 | 1,436 / 1,668 MiB |
 
 Fused passed identical-gradient replay and the paired speed gate. The separate training-path check warned about `conv_proj.weight` after three independently computed updates. The tolerance stayed at `atol=1e-6` and `rtol=1e-4`.
+
+### 8-bit AdamW on the 320 × 320 DENTEX ViT
+
+The RTX 5060 Laptop GPU ran the 87.5M-parameter ViT with BF16 autocast, checkpointing off, and two microbatches of 32. Both optimizers started from the same model weights with fresh optimizer state. Throughput includes host-to-GPU transfer and is the median of four paired trials with 48 timed updates per trial. The 8-bit optimizer was bitsandbytes 0.51.0.
+
+| Optimizer | Median images/s | GPU optimizer state | Peak allocated / reserved VRAM |
+| --- | ---: | ---: | ---: |
+| PyTorch fused AdamW | 318.7 | 667.3 MiB | 2,788.9 / 3,016 MiB |
+| bitsandbytes AdamW8bit | 293.6 | 170.2 MiB | 2,295.9 / 2,436 MiB |
+
+AdamW8bit reduced GPU optimizer state by 74.5% and peak reserved VRAM by 580 MiB. It ran 7.7% slower by median paired difference. A separate run completed all 52 updates with the 3,000 MiB allocator cap enforced, peaking at 2,436 MiB reserved including initialization.
+
+In a separate held-out quality test, five matched seed pairs ran 80 successful updates per optimizer and evaluated the same 138-image holdout. Mean macro AP was 53.82% fused and 53.83% 8-bit. The paired 95% confidence interval for 8-bit minus fused was −0.22 to +0.24 percentage points, within the preset ±1 point margin at update 80.
+
+### Hybrid AdamW on the 320 × 320 DENTEX ViT
+
+Four paired RTX 5060 Laptop GPU trials compared the policies at BF16, 2 × 32, with checkpointing off and 48 measured updates per trial. Both hybrids ran with a 3,000 MiB allocator cap. Fused was measured above the cap to keep the same batch split.
+
+| Policy | Median images/s | Peak allocated / reserved VRAM | Held-out macro AP |
+| --- | ---: | ---: | ---: |
+| Fused AdamW | 273.1 | 2,788.9 / 3,016 MiB | 53.82% |
+| Hybrid, 5 tensors | 264.5 | 2,722.6 / 2,940 MiB | 54.09% |
+| Hybrid, 12 tensors | 267.8 | 2,626.5 / 2,834 MiB | 53.95% |
+
+The twelve-tensor hybrid saved 182 MiB reserved and ran 1.9% slower by median paired difference. Timing ranges overlapped. Both hybrid policies passed the ±1-point held-out margin on the 138-image holdout at 80 updates over five matched seeds. The paired 95% interval for the twelve-tensor policy minus fused was −0.16 to +0.42 percentage points.
 
 ### Activation checkpointing on a ViT
 

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .cuda import find_batch_size
 from .dataloader import LoaderConfig
+from .precision import tune_precision
 from .preflight import DEFAULT_MIN_LOSS_DROP, PreflightReport, PreflightWorkload, run_preflight
 from .reporting import compare_preflight_reports, render_preflight_markdown
 
@@ -315,6 +316,35 @@ def _compare_command(args: argparse.Namespace) -> int:
     return int(error is not None)
 
 
+def _precision_command(args: argparse.Namespace) -> int:
+    with redirect_stdout(sys.stderr) if args.json else nullcontext():
+        try:
+            with _workload_factory(args.workload) as factory:
+                workload = factory(device=args.device, batch_size=args.batch_size)
+                if callable(workload):
+                    make_run, evaluate_quality = workload, None
+                elif isinstance(workload, tuple) and len(workload) == 2 and all(map(callable, workload)):
+                    make_run, evaluate_quality = workload
+                else:
+                    raise ValueError("Return make_run or (make_run, evaluate_quality) from the factory.")
+                quality_settings = {"quality_seeds": tuple(args.quality_seeds)} if args.quality_seeds else {}
+                report = tune_precision(
+                    make_run, batch_size=args.batch_size, budget_bytes=args.budget_mib * MIB,
+                    device=args.device, warmup_steps=args.warmup_steps, measured_steps=args.measured_steps,
+                    repeats=args.repeats, min_gradient_cosine=args.min_gradient_cosine,
+                    max_relative_gradient_error=args.max_relative_gradient_error, evaluate_quality=evaluate_quality,
+                    quality_rule=args.quality_rule, quality_margin=args.quality_margin, **quality_settings,
+                )
+        except Exception as exc:
+            raise RuntimeError(f"Workload {args.workload}: {type(exc).__name__}: {exc}") from exc
+    ok = report.recommended is not None
+    if args.json:
+        _print_json("precision", ok, asdict(report), None if ok else "No eligible precision mode.")
+    else:
+        print(report.summary())
+    return int(not ok)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Check and tune PyTorch training on CUDA.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -345,6 +375,20 @@ def main() -> int:
     formats.add_argument("--json", action="store_true", help="Print a versioned JSON report")
     formats.add_argument("--markdown", action="store_true", help="Print a shareable Markdown report")
     demo.add_argument("--json", action="store_true", help="Print a versioned JSON report")
+    precision = commands.add_parser("precision", help="Tune CUDA training precision on a custom workload")
+    precision.add_argument("workload", help="Python file or module and factory, e.g. workload.py:make_workload")
+    precision.add_argument("--device", default="cuda:0")
+    precision.add_argument("--batch-size", type=int, required=True)
+    precision.add_argument("--budget-mib", type=int, required=True, help="absolute peak PyTorch reserved MiB")
+    precision.add_argument("--warmup-steps", type=int, default=3)
+    precision.add_argument("--measured-steps", type=int, default=10)
+    precision.add_argument("--repeats", type=int, default=4)
+    precision.add_argument("--min-gradient-cosine", type=float)
+    precision.add_argument("--max-relative-gradient-error", type=float)
+    precision.add_argument("--quality-seeds", nargs="+", type=int)
+    precision.add_argument("--quality-margin", type=float, default=.01)
+    precision.add_argument("--quality-rule", choices=("noninferiority", "equivalence"), default="noninferiority")
+    precision.add_argument("--json", action="store_true", help="Print a versioned JSON report")
     compare = commands.add_parser("compare", help="Compare compatible preflight JSON reports")
     compare.add_argument("baseline", type=Path)
     compare.add_argument("candidate", type=Path)
@@ -354,6 +398,8 @@ def main() -> int:
     try:
         if args.command == "preflight":
             return _preflight_command(args)
+        if args.command == "precision":
+            return _precision_command(args)
         if args.command == "compare":
             return _compare_command(args)
         return run_demo(args.device, args.cap, args.headroom, json_output=args.json)

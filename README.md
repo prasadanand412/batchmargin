@@ -25,7 +25,7 @@ Memory and throughput benchmarks are verified on NVIDIA CUDA. ROCm PyTorch uses 
 
 ## JSON reports for scripts
 
-Both CLI commands accept `--json` and emit a single versioned document on standard output.
+The demo, preflight, compare and precision commands accept `--json` and emit a single versioned document on standard output.
 
 ```console
 batchmargin demo --cap 32 --json
@@ -453,7 +453,60 @@ To enforce gradient agreement, pass either or both of `min_gradient_cosine=0.995
 
 After an FP16 overflow, the tuner restores registered model buffers and the default Python, Torch CPU, and selected CUDA device random states before retrying the same batch. Snapshots and retries count toward timing and VRAM. If the loss uses NumPy, custom generators, or other mutable state outside the model, manage that state in your workload.
 
-For the optional held-out check, pass `evaluate_quality(mode, seed)`, a callback that starts from a matched checkpoint for that seed, trains for the same number of successful updates, and returns a score between 0 and 1 on the same held-out split. The tuner calls it once per mode and seed for the short-test winner and strict FP32. It uses five paired seeds and a two-sided 95% interval. With `quality_margin=0.01`, the entire interval must fit inside ±1 percentage point. A failed or inconclusive check falls back to FP32 if it passed the short test and fits. Otherwise the tuner returns no recommendation. The budget applies to short trials. Without the callback, the report says **held-out quality not evaluated**.
+The precision budget is **absolute peak PyTorch reserved VRAM** during the short trial, including setup, warmup and memory already reserved when a trial starts. The generic throughput benchmark instead reports how much the peak rises above its starting reservation. The precision budget filters the recommendation after measurement, so a trial can exceed it. Allocator peaks exclude memory outside PyTorch, and the budget does not apply to the separate held-out runs.
+
+Pass `evaluate_quality(mode, seed)` to rank eligible modes by speed and check the faster alternatives against strict FP32 in that order. The tuner reuses the FP32 score for each seed. It selects the first passing mode, or keeps FP32 if eligible when the alternatives fail or are inconclusive. With no eligible result it returns no recommendation. Without the callback, the report says **held-out quality not evaluated**.
+
+The default gate checks whether the one-sided 95% lower bound for the paired score difference exceeds `-quality_margin`. With `quality_margin=0.01`, it checks for evidence that the candidate loses less than 1 percentage point. A clear improvement can pass. Use `quality_rule="equivalence"` to require the two-sided 95% interval entirely inside ±1 point. With the default five seeds, the two-sided interval's half-width is about 1.24 times the standard deviation of the paired differences. Small validation sets and noisy seeds often produce an inconclusive result. Choose the margin and seed count in advance based on the smallest drop that matters and the variation you expect. The intervals apply to individual comparisons.
+
+### Check held-out macro AP
+
+This example uses your project's model, loss, training batch stream and macro AP evaluator. Each mode starts fresh with the same seed, receives the same batch sequence, retries the same batch after an FP16 skip and evaluates its final model in strict FP32. Keep the held-out split separate from checkpoint selection. For models with mutable buffers or stochastic forwards, your training loop should also restore that state when retrying. The tuner's own short trial does this automatically.
+
+```python
+from batchmargin import precision_settings
+
+def evaluate_quality(mode, seed):
+    torch.manual_seed(seed)
+    model = build_model().to(device="cuda:0", dtype=torch.float32).train()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    scaler = torch.amp.GradScaler("cuda", enabled=mode == "fp16")
+
+    # Yield deterministic batches on CUDA, including matched augmentations per seed.
+    batches = iter(training_batches(seed))
+    with precision_settings(mode) as dtype:
+        for _ in range(80):
+            images, targets = next(batches)
+            for _ in range(9):
+                optimizer.zero_grad(set_to_none=True)
+                with torch.autocast("cuda", dtype=dtype, enabled=dtype is not None):
+                    loss = loss_fn(model(images), targets)
+                scaler.scale(loss).backward()
+                scale = scaler.get_scale()
+                scaler.step(optimizer)
+                scaler.update()
+                if scaler.get_scale() >= scale:
+                    break
+            else:
+                raise RuntimeError("Too many FP16 overflows on the same batch.")
+
+    with precision_settings("fp32"), torch.inference_mode():
+        return float(held_out_macro_ap(model.eval()))  # Fixed split, score from 0 to 1.
+
+report = tune_precision(
+    make_run, batch_size=len(images), budget_bytes=2500 * 2**20,
+    evaluate_quality=evaluate_quality, quality_seeds=(42, 43, 44, 45, 46),
+)
+print(report.summary())
+```
+
+### Run the precision tuner from the CLI
+
+```bash
+batchmargin precision workload.py:make_precision_workload --batch-size 32 --budget-mib 2500 --json
+```
+
+The CLI imports your workload file. Use a trusted file with a `make_precision_workload(*, device, batch_size)` factory that returns a `make_run` callback or a `(make_run, evaluate_quality)` pair. The callbacks have the same signatures as in the Python examples. This command runs the precision sweep. The option `preflight --precision` records a label in a general preflight report. An exit code of 1 signals an error or that no mode qualified.
 
 To apply the result in a training loop, use `with precision_settings(report.recommended.mode) as autocast_dtype:` around the run. Use `torch.autocast("cuda", dtype=autocast_dtype, enabled=autocast_dtype is not None)` around the forward and loss only. Use a `GradScaler` for FP16 updates. The context restores PyTorch precision flags on exit. Run the tuner in a process without concurrent training because those flags apply across the process.
 
@@ -693,6 +746,18 @@ In a separate quality test, each of five matched seeds used 90 successful update
 | FP16 | 49.01% | −0.08 | −0.43 to +0.27 |
 
 Both intervals met the predeclared ±1 point margin for the mean paired difference on this workload. BF16 was 1.02 points below FP32 on one seed.
+
+#### v0.15.0 held-out gate rerun
+
+The rerun on the RTX 5060 Laptop GPU reproduced all 15 macro AP scores from the original 87.5M-parameter DENTEX ViT run. It used the original five seeds (42–46), 90 successful updates per mode after a shared three-update FP32 warmup per seed, and strict FP32 evaluation on the same 138 held-out images. No updates were skipped.
+
+| Training precision | Mean held-out macro AP | Difference vs. FP32 (pp) | Old two-sided 95% interval (pp) | New one-sided 95% lower bound (pp) |
+| --- | ---: | ---: | ---: | ---: |
+| Strict FP32 | 49.09% | Reference | | |
+| BF16 | 48.79% | −0.29 | −0.86 to +0.27 | −0.73 |
+| FP16 | 49.01% | −0.08 | −0.43 to +0.27 | −0.35 |
+
+Both mixed-precision modes passed both gates at the 1 percentage point margin. BF16 still led the recommendation when we kept the original short-test speed ranking fixed. The gate applies to the mean paired difference across seeds. BF16 was 1.02 points behind FP32 on seed 46.
 
 ### v0.11.0 gradient limits and smaller checkpoint audits
 

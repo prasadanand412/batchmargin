@@ -29,6 +29,17 @@ class PrecisionTests(unittest.TestCase):
         )
         self.assertEqual(inconclusive.status, "inconclusive")
 
+    def test_noninferiority_accepts_clear_improvement_and_equivalence_does_not(self):
+        scores = lambda mode, seed: .5 if mode == "fp32" else .54 + seed * .005
+        args = (scores, "bf16", (0, 1, 2, 3, 4), .01)
+        better = _compare_quality(*args)
+        self.assertEqual(better.status, "better")
+        self.assertTrue(better.passed)
+        self.assertGreater(better.lower_bound, .01)
+        equivalent = _compare_quality(*args, rule="equivalence")
+        self.assertEqual(equivalent.status, "outside_margin")
+        self.assertFalse(equivalent.passed)
+
     def test_validates_gradient_limits(self):
         for parameter, value in (("min_gradient_cosine", 1.1), ("min_gradient_cosine", float("nan")),
                                  ("max_relative_gradient_error", -.1)):
@@ -55,7 +66,8 @@ class PrecisionTests(unittest.TestCase):
             rates = {"fp32": 120., "tf32": 100., "bf16": 200., "fp16": 110.}
             trials = {}
             for mode in modes:
-                make_step(mode)()
+                with settings["trial_context"](mode):
+                    make_step(mode)()
                 trials[mode] = [ThroughputTrial(batch_for(mode), 1, "ok", 1., rates[mode], 0)]
             return settings["device"], trials
 
@@ -144,7 +156,8 @@ class PrecisionTests(unittest.TestCase):
         def benchmark(make_step, modes, batch_for, **settings):
             trials = {}
             for mode in modes:
-                make_step(mode)()
+                with settings["trial_context"](mode):
+                    make_step(mode)()
                 rate = 200. if mode == "bf16" else 100.
                 trials[mode] = [ThroughputTrial(batch_for(mode), 1, "ok", 1., rate, 0)]
             return settings["device"], trials
@@ -161,3 +174,95 @@ class PrecisionTests(unittest.TestCase):
                 self.assertEqual(report.fastest.mode, "bf16")
                 self.assertEqual(report.recommended.mode, expected)
                 self.assertEqual(report.quality.status, "within_margin" if expected == "bf16" else "outside_margin")
+
+
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.is_bf16_supported(), "CUDA BF16 required")
+    def test_quality_gate_tries_next_faster_mode_and_reuses_fp32_scores(self):
+        inputs = torch.ones(8, 4, device="cuda")
+        evaluated = []
+
+        def factory():
+            model = torch.nn.Linear(4, 2, device="cuda")
+            optimizer = torch.optim.SGD(model.parameters(), lr=.001)
+            return OneBatchRun(model, optimizer, lambda: model(inputs).float().square().mean())
+
+        def benchmark(make_step, modes, batch_for, **settings):
+            rates = {"fp32": 100., "tf32": 150., "bf16": 200., "fp16": 90.}
+            trials = {}
+            for mode in modes:
+                with settings["trial_context"](mode):
+                    make_step(mode)()
+                trials[mode] = [ThroughputTrial(batch_for(mode), 1, "ok", 1., rates[mode], 0)]
+            return settings["device"], trials
+
+        def evaluate(mode, seed):
+            evaluated.append((mode, seed))
+            return {"fp32": .5, "bf16": .47, "tf32": .55}[mode]
+
+        seeds = (10, 11, 12)
+        with patch("batchmargin.precision._benchmark_trials", side_effect=benchmark):
+            report = tune_precision(factory, batch_size=8, budget_bytes=512 * 2**20,
+                                    warmup_steps=0, measured_steps=1, repeats=1,
+                                    evaluate_quality=evaluate, quality_seeds=seeds)
+        self.assertEqual(report.fastest.mode, "bf16")
+        self.assertEqual(report.recommended.mode, "tf32")
+        self.assertEqual([(q.mode, q.status) for q in report.quality_checks],
+                         [("bf16", "outside_margin"), ("tf32", "better")])
+        self.assertEqual([seed for mode, seed in evaluated if mode == "fp32"], list(seeds))
+        self.assertIn("Held-out quality (bf16)", report.summary())
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_cuda_flags_restore_before_cleanup_when_trial_sync_ooms(self):
+        backends = (torch.backends, torch.backends.cuda.matmul, torch.backends.cudnn,
+                    getattr(torch.backends.cudnn, "conv", None))
+        settings = (
+            [(backend, "fp32_precision") for backend in backends]
+            if all(hasattr(backend, "fp32_precision") for backend in backends)
+            else [(torch.backends.cuda.matmul, "allow_tf32"), (torch.backends.cudnn, "allow_tf32")]
+        )
+
+        def flags():
+            return tuple(getattr(backend, attr) for backend, attr in settings)
+
+        inputs = torch.ones(4, 2, device="cuda")
+        sync = torch.cuda.synchronize
+        observed = []
+
+        def sync_once(*args, **kwargs):
+            observed.append(flags())
+            # Initial cleanup is call one. Call two is the post-warmup sync.
+            if len(observed) == 2:
+                raise torch.cuda.OutOfMemoryError("forced post-warmup OOM")
+            return sync(*args, **kwargs)
+
+        def factory():
+            model = torch.nn.Linear(2, 2, device="cuda")
+            optimizer = torch.optim.SGD(model.parameters(), lr=.001)
+            return OneBatchRun(model, optimizer, lambda: model(inputs).float().square().mean())
+
+        with precision_settings("tf32"):
+            before = flags()
+            with patch("torch.cuda.synchronize", side_effect=sync_once):
+                report = tune_precision(factory, batch_size=4, budget_bytes=512 * 2**20,
+                                        warmup_steps=1, measured_steps=2, repeats=1)
+            self.assertEqual(flags(), before)
+        self.assertNotEqual(observed[1], before)
+        self.assertEqual(observed[2], before)
+        self.assertEqual(report.results[0].trials[0].status, "oom")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_budget_includes_live_allocator_reservations(self):
+        inputs = torch.ones(4, 2, device="cuda")
+        original_reservation = torch.empty(16 * 2**20, dtype=torch.uint8, device="cuda")
+
+        def factory():
+            model = torch.nn.Linear(2, 2, device="cuda")
+            optimizer = torch.optim.SGD(model.parameters(), lr=.001)
+            return OneBatchRun(model, optimizer, lambda: model(inputs).float().square().mean())
+
+        report = tune_precision(factory, batch_size=4, budget_bytes=12 * 2**20,
+                                warmup_steps=0, measured_steps=1, repeats=1)
+        self.assertTrue(all(row.peak_reserved_bytes >= original_reservation.nbytes
+                            for row in report.results if row.trials))
+        self.assertFalse(any(row.fits_budget for row in report.results))
+        self.assertIsNone(report.recommended)

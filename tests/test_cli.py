@@ -20,6 +20,38 @@ class CLITests(unittest.TestCase):
                 code = main()
         return code, json.loads(output.getvalue())
 
+    def test_precision_cli_loads_workload_and_emits_versioned_json(self):
+        from batchmargin.precision import PrecisionTuningReport
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "precision_example.py"
+            path.write_text(
+                "def factory(*, device, batch_size):\n"
+                "    assert device == 'cuda:0' and batch_size == 8\n"
+                "    print('loading workload')\n"
+                "    return lambda: 'run', lambda mode, seed: .5\n",
+                encoding="utf-8",
+            )
+            report = PrecisionTuningReport("cuda:0", 16 * 2**20, (), None, None, None)
+            messages = io.StringIO()
+            with patch("batchmargin.cli.tune_precision", return_value=report) as tune:
+                with contextlib.redirect_stderr(messages):
+                    code, document = self.run_json(
+                        "precision", f"{path}:factory", "--batch-size", "8", "--budget-mib", "16",
+                        "--quality-rule", "equivalence", "--quality-seeds", "3", "4", "5",
+                    )
+
+        self.assertEqual(code, 1)
+        self.assertFalse(document["ok"])
+        self.assertEqual(document["command"], "precision")
+        self.assertEqual(document["schema_version"], 1)
+        self.assertIn("loading workload", messages.getvalue())
+        self.assertEqual(tune.call_args.args[0](), "run")
+        self.assertEqual(tune.call_args.kwargs["evaluate_quality"]("fp32", 3), .5)
+        self.assertEqual(tune.call_args.kwargs["quality_rule"], "equivalence")
+        self.assertEqual(tune.call_args.kwargs["quality_seeds"], (3, 4, 5))
+        self.assertEqual(tune.call_args.kwargs["budget_bytes"], 16 * 2**20)
+
     def test_compare_regression_exit_keeps_the_comparison_in_json(self):
         def document(rate):
             return {

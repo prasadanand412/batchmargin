@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.15.0 · 2026-12-15
+
+### Added
+
+- Run the precision tuner on a custom workload with `batchmargin precision`. The CLI supports versioned JSON, gradient limits and held-out gate settings.
+- Choose the paired seed count and set `quality_rule="equivalence"` to use the previous two-sided margin.
+
+### Changed
+
+- The default precision gate uses a one-sided 95% lower bound against the allowed quality drop, so a clear held-out improvement can pass.
+- Faster eligible modes are checked in speed order. The tuner reuses strict FP32 scores and reports each attempted quality check.
+
+### Fixed
+
+- Precision benchmarks restore PyTorch backend flags when a trial fails, including when CUDA runs out of memory during synchronization.
+
+### Benchmarks
+
+- The matched five-seed RTX 5060 Laptop GPU DENTEX ViT rerun reproduced all original macro AP scores at update 90. BF16 and FP16 cleared the 1 percentage point margin under both rules. BF16 remained the recommendation with the original speed ranking.
+
 ## 0.14.0 · 2026-12-15
 
 ### Added

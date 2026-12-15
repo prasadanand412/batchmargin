@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 import gc
 from dataclasses import dataclass
 from statistics import median
 from time import perf_counter
-from typing import Callable, Hashable, Iterable, Literal, TypeVar
+from typing import Callable, ContextManager, Hashable, Iterable, Literal, TypeVar
 
 
 _Candidate = TypeVar("_Candidate", bound=Hashable)
@@ -104,6 +105,7 @@ def _benchmark_trials(
     headroom_bytes: int,
     counterbalance: bool = False,
     clear_before: bool = True,
+    trial_context: Callable[[_Candidate], ContextManager] | None = None,
 ) -> tuple[str, dict[_Candidate, list[ThroughputTrial]]]:
     """Run one CUDA session for an ordered set of trial candidates."""
     if warmup_steps < 0 or measured_steps < 1 or repeats < 1:
@@ -148,20 +150,21 @@ def _benchmark_trials(
                 torch.cuda.reset_peak_memory_stats(target)
                 step = None
                 try:
-                    step = make_step(candidate)
-                    for _ in range(warmup_steps):
-                        step()
-                    torch.cuda.synchronize(target)
-                    started = perf_counter()
-                    for _ in range(measured_steps):
-                        step()
-                    torch.cuda.synchronize(target)
-                    elapsed = perf_counter() - started
-                    reserved = max(0, torch.cuda.max_memory_reserved(target) - already_reserved)
-                    status = "over_budget" if trial_budget is not None and reserved > trial_budget else "ok"
-                    trial = ThroughputTrial(
-                        size, repeat, status, elapsed, size * measured_steps / elapsed, reserved, trial_budget
-                    )
+                    with trial_context(candidate) if trial_context is not None else nullcontext():
+                        step = make_step(candidate)
+                        for _ in range(warmup_steps):
+                            step()
+                        torch.cuda.synchronize(target)
+                        started = perf_counter()
+                        for _ in range(measured_steps):
+                            step()
+                        torch.cuda.synchronize(target)
+                        elapsed = perf_counter() - started
+                        reserved = max(0, torch.cuda.max_memory_reserved(target) - already_reserved)
+                        status = "over_budget" if trial_budget is not None and reserved > trial_budget else "ok"
+                        trial = ThroughputTrial(
+                            size, repeat, status, elapsed, size * measured_steps / elapsed, reserved, trial_budget
+                        )
                 except _ReservedBudgetExceeded as exc:
                     trial = ThroughputTrial(size, repeat, "over_budget", None, None,
                                             exc.reserved_bytes, exc.budget_bytes)

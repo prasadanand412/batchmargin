@@ -7,7 +7,7 @@ import random
 from statistics import median
 from typing import TYPE_CHECKING, Callable, Iterator, Literal
 
-from ._quality import paired_quality_interval
+from ._quality import paired_quality_bounds, paired_quality_interval
 from .one_batch import OneBatchRun
 from .throughput import _benchmark_trials
 
@@ -15,6 +15,8 @@ if TYPE_CHECKING:
     from torch import dtype
 
 PrecisionMode = Literal["fp32", "tf32", "bf16", "fp16"]
+_QualityRule = Literal["noninferiority", "equivalence"]
+_QualityStatus = Literal["within_margin", "noninferior", "better", "outside_margin", "inconclusive"]
 _MODES: tuple[PrecisionMode, ...] = ("fp32", "tf32", "bf16", "fp16")
 
 
@@ -84,7 +86,13 @@ class PrecisionQuality:
     margin: float
     seed_scores: tuple[tuple[int, float, float], ...]
     confidence_interval: tuple[float, float]
-    status: Literal["within_margin", "outside_margin", "inconclusive"]
+    status: _QualityStatus
+    rule: _QualityRule = "equivalence"
+    lower_bound: float | None = None
+
+    @property
+    def passed(self) -> bool:
+        return self.status in ("within_margin", "noninferior", "better")
 
 
 @dataclass(frozen=True)
@@ -96,6 +104,7 @@ class PrecisionTuningReport:
     recommended: PrecisionResult | None
     quality: PrecisionQuality | None
     performance_winner: PrecisionResult | None = None
+    quality_checks: tuple[PrecisionQuality, ...] = ()
 
     def summary(self) -> str:
         def fmt(value, divisor=1):
@@ -116,29 +125,51 @@ class PrecisionTuningReport:
         if self.performance_winner is not None:
             lines.append(f"Fastest within VRAM budget: {self.performance_winner.mode}")
         lines.append(f"Fastest eligible short test: {self.fastest.mode if self.fastest else 'none'}")
-        if self.quality is None:
+        checks = self.quality_checks or ((self.quality,) if self.quality is not None else ())
+        if not checks:
             lines.append("Held-out quality: not evaluated")
-        else:
-            low, high = self.quality.confidence_interval
-            lines.append(f"Held-out quality ({self.quality.mode}): {self.quality.status} "
-                         f"(95% interval {low:+.2%} to {high:+.2%})")
+        for check in checks:
+            low, high = check.confidence_interval
+            detail = f"95% interval {low:+.2%} to {high:+.2%}"
+            if check.lower_bound is not None:
+                detail += f", one-sided 95% lower bound {check.lower_bound:+.2%}"
+            lines.append(f"Held-out quality ({check.mode}): {check.status} ({detail})")
         lines.append(f"Recommended: {self.recommended.mode if self.recommended else 'no change recommended'}")
         return "\n".join(lines)
 
 
-def _compare_quality(evaluate, mode, seeds, margin):
+def _compare_quality(evaluate, mode, seeds, margin, *, rule="noninferiority", reference_scores=None):
+    def score(candidate, seed):
+        with precision_settings(candidate):
+            value = float(evaluate(candidate, seed))
+        if not isfinite(value) or not 0 <= value <= 1:
+            raise ValueError("Held-out scores must be finite and between 0 and 1.")
+        return value
+
+    if reference_scores is None:
+        reference_scores = {}
     rows = []
     for seed in seeds:
-        values = []
-        for candidate in ("fp32", mode):
-            with precision_settings(candidate):
-                value = float(evaluate(candidate, seed))
-            if not isfinite(value) or not 0 <= value <= 1:
-                raise ValueError("Held-out scores must be finite and between 0 and 1.")
-            values.append(value)
-        rows.append((seed, *values))
-    interval, status = paired_quality_interval(rows, margin)
-    return PrecisionQuality(mode, margin, tuple(rows), interval, status)
+        if seed not in reference_scores:
+            reference_scores[seed] = score("fp32", seed)
+        rows.append((seed, reference_scores[seed], score(mode, seed)))
+    if rule == "equivalence":
+        interval, status = paired_quality_interval(rows, margin)
+        return PrecisionQuality(mode, margin, tuple(rows), interval, status)
+
+    interval, lower = paired_quality_bounds(rows)
+    low, high = interval
+    if lower > margin:
+        status = "better"
+    elif low >= -margin and high <= margin:
+        status = "within_margin"
+    elif lower > -margin:
+        status = "noninferior"
+    elif high < -margin:
+        status = "outside_margin"
+    else:
+        status = "inconclusive"
+    return PrecisionQuality(mode, margin, tuple(rows), interval, status, rule, lower)
 
 
 def _snapshot_retry_state(model, target, torch):
@@ -182,6 +213,7 @@ def tune_precision(
     evaluate_quality: Callable[[PrecisionMode, int], float] | None = None,
     quality_seeds: tuple[int, ...] = (42, 43, 44, 45, 46),
     quality_margin: float = 0.01,
+    quality_rule: _QualityRule = "noninferiority",
 ) -> PrecisionTuningReport:
     """Screen training precision on a fixed representative batch with fresh state.
 
@@ -195,10 +227,12 @@ def tune_precision(
 
     Optional evaluate_quality(mode, seed) returns a held-out score in [0, 1].
     Use matched data, initialization and successful update counts. The callback
-    owns training, autocast, RNG seeding and evaluation. Only the fastest mode
-    selected by the short test is evaluated against FP32 using five paired seeds.
-    If its 95% interval crosses the margin, the recommendation stays at FP32
-    if eligible, or becomes None. The budget applies to the short tests.
+    owns training, autocast, RNG seeding and evaluation. Faster eligible
+    modes are checked in speed order against strict FP32. By default a
+    one-sided 95% lower bound must exceed the negative margin. Set
+    quality_rule="equivalence" to require a two-sided interval inside both
+    margins. The budget applies to absolute peak PyTorch reserved memory
+    during short trials, including allocator reservations present at setup.
     """
     if any(type(v) is not int or v < 1 for v in (batch_size, budget_bytes, measured_steps, repeats)):
         raise ValueError("batch_size, budget_bytes, measured_steps and repeats must be positive integers.")
@@ -216,8 +250,11 @@ def tune_precision(
     if not 0 < quality_margin <= 1:
         raise ValueError("quality_margin must be in (0, 1].")
     quality_seeds = tuple(quality_seeds)
-    if len(quality_seeds) != 5 or any(type(s) is not int for s in quality_seeds) or len(set(quality_seeds)) != 5:
-        raise ValueError("Supply five distinct integer quality seeds.")
+    if (len(quality_seeds) < 2 or any(type(s) is not int for s in quality_seeds)
+            or len(set(quality_seeds)) != len(quality_seeds)):
+        raise ValueError("Supply at least two distinct integer quality seeds.")
+    if quality_rule not in ("noninferiority", "equivalence"):
+        raise ValueError("quality_rule must be 'noninferiority' or 'equivalence'.")
 
     import torch
 
@@ -247,47 +284,39 @@ def tune_precision(
         (scaler.scale(loss) if scaler is not None else loss).backward()
         return loss.detach()
 
-    # The generator closes when the benchmark drops the step callback, restoring flags.
-    def steps(mode, state):
-        with precision_settings(mode) as amp_dtype:
-            run = fresh()
-            scaler = torch.amp.GradScaler("cuda") if mode == "fp16" else None
-            for _ in range(warmup_steps + measured_steps):
-                if state["status"] == "ok":
-                    restore = _snapshot_retry_state(run.model, target, torch) if scaler is not None else None
-                    for _ in range(9):
-                        loss = backward(run, amp_dtype, scaler)
-                        if scaler is None:
-                            run.optimizer.step()
-                            break
-                        scale = scaler.get_scale()
-                        scaler.step(run.optimizer)
-                        scaler.update()
-                        if scaler.get_scale() >= scale:
-                            break
-                        state["skips"] += 1
-                        restore()
-                    else:
-                        state["status"] = "retry limit reached"
-                    state["finite"] = state["finite"] & loss.isfinite()
-                    del restore
-                yield
-
     def factory(mode):
         state = {"status": "ok", "skips": 0, "finite": True, "peak": (None, None)}
         records[mode].append(state)
-        iterator = steps(mode, state)
+        run = fresh()
+        amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}.get(mode)
+        scaler = torch.amp.GradScaler("cuda") if mode == "fp16" else None
         calls = 0
 
         def step():
             nonlocal calls
-            next(iterator)
+            if state["status"] == "ok":
+                restore = _snapshot_retry_state(run.model, target, torch) if scaler is not None else None
+                for _ in range(9):
+                    loss = backward(run, amp_dtype, scaler)
+                    if scaler is None:
+                        run.optimizer.step()
+                        break
+                    scale = scaler.get_scale()
+                    scaler.step(run.optimizer)
+                    scaler.update()
+                    if scaler.get_scale() >= scale:
+                        break
+                    state["skips"] += 1
+                    restore()
+                else:
+                    state["status"] = "retry limit reached"
+                state["finite"] = state["finite"] & loss.isfinite()
+                del restore
             calls += 1
             if calls == warmup_steps + measured_steps:
                 state["peak"] = (torch.cuda.max_memory_allocated(target), torch.cuda.max_memory_reserved(target))
                 if not bool(state["finite"]):
                     state["status"] = "non-finite loss"
-                iterator.close()
 
         return step
 
@@ -352,7 +381,7 @@ def tune_precision(
         _, timing = _benchmark_trials(
             factory, active, lambda _: batch_size, device=str(target),
             warmup_steps=warmup_steps, measured_steps=measured_steps, repeats=repeats,
-            budget_bytes=None, headroom_bytes=0, counterbalance=True,
+            budget_bytes=None, headroom_bytes=0, counterbalance=True, trial_context=precision_settings,
         )
         try:
             reference = gradients("fp32")
@@ -380,14 +409,29 @@ def tune_precision(
 
         performance_winner = max((row for row in results if row.fits_budget),
                                  key=lambda row: row.median_samples_per_second, default=None)
-        eligible = [row for row in results if row.gradient_check_passed]
-        fastest = max(eligible, key=lambda row: row.median_samples_per_second, default=None)
-        quality = None
+        eligible = sorted(
+            (row for row in results if row.gradient_check_passed),
+            key=lambda row: row.median_samples_per_second, reverse=True,
+        )
+        fastest = eligible[0] if eligible else None
         recommended = fastest
-        if evaluate_quality is not None and fastest is not None and fastest.mode != "fp32":
-            quality = _compare_quality(evaluate_quality, fastest.mode, quality_seeds, quality_margin)
-            if quality.status != "within_margin":
-                recommended = next((row for row in eligible if row.mode == "fp32"), None)
+        quality_checks = []
+        if evaluate_quality is not None:
+            recommended = None
+            reference_scores = {}
+            for row in eligible:
+                if row.mode == "fp32":
+                    recommended = row
+                    break
+                quality = _compare_quality(
+                    evaluate_quality, row.mode, quality_seeds, quality_margin,
+                    rule=quality_rule, reference_scores=reference_scores,
+                )
+                quality_checks.append(quality)
+                if quality.passed:
+                    recommended = row
+                    break
 
+    quality = quality_checks[-1] if quality_checks else None
     return PrecisionTuningReport(str(target), budget_bytes, tuple(results), fastest, recommended, quality,
-                                 performance_winner)
+                                 performance_winner, tuple(quality_checks))

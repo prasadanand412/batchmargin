@@ -47,6 +47,12 @@ class VerifiedTailPaddingTests(unittest.TestCase):
         torch.testing.assert_close(logits.grad, padded_logits.grad[:2])
         self.assertEqual(torch.count_nonzero(padded_logits.grad[2:]).item(), 0)
 
+    def test_require_padding_starts_after_the_original_tail(self):
+        with patch("batchmargin.tail_padding._measure", side_effect=[(100, 200), (90, 150)]) as measure:
+            padding = verify_tail_padding(PLAN, lambda *_: None, [(SHAPE, 2)], require_padding=True)
+        self.assertEqual([call.args[1].shape[0] for call in measure.call_args_list], [6, 3])
+        self.assertEqual(padding.batch_size_for(SHAPE, 2), 3)
+
     def test_fails_when_no_tail_fits(self):
         with patch("batchmargin.tail_padding._measure", side_effect=[(100, 200), *([None] * 5)]):
             with self.assertRaisesRegex(RuntimeError, "No tail size"):

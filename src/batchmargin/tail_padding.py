@@ -15,6 +15,10 @@ if TYPE_CHECKING:
 _IGNORE_INDEX = -100
 
 
+class _TailVerificationFailed(RuntimeError):
+    pass
+
+
 @dataclass(frozen=True)
 class TailPaddingDecision:
     sample_shape: tuple[int, ...]
@@ -108,6 +112,7 @@ def verify_tail_padding(
     device: str = "cuda:0",
     budget_bytes: int | None = None,
     repeats: int = 2,
+    require_padding: bool = False,
 ) -> VerifiedTailPadding:
     """Find the smallest measured row count that fits each short batch.
 
@@ -116,6 +121,7 @@ def verify_tail_padding(
     ignore the dummy targets. Full batches are remeasured to set allocated
     and reserved memory ceilings. A supplied budget further caps added
     reserved bytes. Checks measure isolated workloads on the configured GPU.
+    Set require_padding if the original row count has already failed in context.
     """
     if type(repeats) is not int or repeats < 2:
         raise ValueError("Use at least two repeats to verify a tail size.")
@@ -139,16 +145,16 @@ def verify_tail_padding(
         full = _full_batch_size(plan, shape)
         envelope = measure(shape, full, full, None)
         if envelope is None:
-            raise RuntimeError(f"The full batch for {shape} failed during tail verification.")
+            raise _TailVerificationFailed(f"The full batch for {shape} failed during tail verification.")
         allocated_limit, reserved_limit = envelope
         if budget_bytes is not None:
             reserved_limit = min(reserved_limit, budget_bytes)
         for real_rows in sorted(counts):
-            for padded_rows in range(real_rows, full + 1):
+            for padded_rows in range(real_rows + int(require_padding), full + 1):
                 peaks = measure(shape, padded_rows, real_rows, reserved_limit)
                 if peaks is not None and peaks[0] <= allocated_limit and peaks[1] <= reserved_limit:
                     decisions.append(TailPaddingDecision(shape, real_rows, padded_rows, *peaks))
                     break
             else:
-                raise RuntimeError(f"No tail size for {shape} with {real_rows} real rows fit the measured budget.")
+                raise _TailVerificationFailed(f"No tail size for {shape} with {real_rows} real rows fit the measured budget.")
     return VerifiedTailPadding(plan, tuple(decisions))

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.16.0 · 2026-12-15
+
+### Added
+
+- `diagnose_tail_padding()` traces CUDA batches to identify the first shape that exceeds a reserved VRAM budget or runs out of memory. It uses the existing verifier for a planned short tail, reports the selected masked padding, and shows whether the full replay stayed within budget.
+- `verify_tail_padding()` accepts `require_padding=True` when the original short batch has already failed in context.
+
+### Benchmarks
+
+- On the RTX 5060 Laptop GPU, the DENTEX CNN trace identified the two-image 256 × 256 tail at batch 6. Adding one masked row let the full replay fit, reducing peak reserved VRAM from 3,502 to 1,208 MiB for that run.
+
 ## 0.15.0 · 2026-12-15
 
 ### Added

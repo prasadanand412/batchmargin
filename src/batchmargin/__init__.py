@@ -2,6 +2,7 @@ from .gradient_audit import GradientAudit, GradientComparison, audit_gradients
 from .accumulation import AccumulationPlan, AccumulationResult, plan_accumulation
 from .shape_plan import ShapeRecommendation, VariableBatchPlan, plan_variable_batches
 from .shape_sampler import ShapeBatchSampler
+from .tail_diagnosis import TailBatchTrace, TailMemoryStep, TailPaddingDiagnosis, diagnose_tail_padding
 from .tail_padding import TailPaddingDecision, VerifiedTailPadding, verify_tail_padding
 from .memory_profile import KnownStorage, MemoryPhase, TrainingMemoryProfile, profile_training_memory
 from .oom_explain import OOMExplanation, explain_oom
@@ -35,6 +36,10 @@ __all__ = [
     "VariableBatchPlan",
     "plan_variable_batches",
     "ShapeBatchSampler",
+    "TailBatchTrace",
+    "TailMemoryStep",
+    "TailPaddingDiagnosis",
+    "diagnose_tail_padding",
     "TailPaddingDecision",
     "VerifiedTailPadding",
     "verify_tail_padding",

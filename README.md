@@ -269,6 +269,32 @@ for images, targets in loader:
 
 The helper supports class-index cross-entropy. It averages the loss over real rows and gives dummy logits zero gradient. Layers that mix information across examples, such as training-mode BatchNorm, can still see dummy inputs. Verify end-to-end behavior for those models.
 
+### Diagnose a short batch that spikes VRAM
+
+Use `diagnose_tail_padding()` to find the first batch that exceeds an absolute peak PyTorch reserved-VRAM budget or runs out of CUDA memory. It reports the 1-based batch number, input shape, and reserved memory before and during the step. If that batch is a planned short tail, it uses the existing verifier to find the smallest passing masked padding and replays the schedule with that padding for matching tails.
+
+```python
+from batchmargin import diagnose_tail_padding
+
+def make_trial():
+    # Use fresh model and optimizer state on every call. Replay the same batches.
+    train_step = make_training_step()
+    return iter(cpu_batches), train_step
+
+report = diagnose_tail_padding(
+    plan, make_trial, probe, budget_bytes=3000 * 2**20, device="cuda:0",
+)
+print(report.summary())
+if report.padding_passed:
+    print(report.verified_padding.decisions)
+```
+
+`cpu_batches` yields unpadded input tensors and one `torch.long` class index per row, on CPU. The training step moves them to CUDA and uses cross-entropy with `ignore_index=-100`. `probe(config, real_rows)` is the same isolated callback used by `verify_tail_padding()`. Give it representative inputs in `config.shape`, use the same training operations and precision, and mark any dummy targets with `-100`.
+
+The diagnosis synchronizes each batch to capture the memory peak. The limit is a reporting threshold and does not cap allocations. An isolated probe can pass while the full replay still exceeds the budget. Check `report.padding_passed` before using the candidate. If model setup exceeds the budget or the first failure is a full batch, the diagnostic reports that case without attempting tail padding.
+
+On an RTX 5060 Laptop GPU, the DENTEX FP32 CNN trace flagged batch 6, a two-image 256 × 256 tail that grew reserved VRAM from 1,372 to 3,502 MiB. The verifier accepted three rows with one masked in both isolated probes. The replay processed the same 384 images in 32 batches, added four masked rows across four epochs, and stayed under 3,000 MiB with a 1,208 MiB peak. A loss check verified that the dummy row received zero gradient and that real-logit gradients matched.
+
 ## Compare AdamW implementations
 
 `tune_adamw()` measures full training-step throughput and peak allocated and reserved CUDA memory for plain, foreach, and fused AdamW. It uses your model, optimizer settings, and a representative fixed batch. Set `baseline` to the implementation you already use. For a typical CUDA AdamW with default implementation flags, use `baseline="foreach"` if that is what your PyTorch build uses.

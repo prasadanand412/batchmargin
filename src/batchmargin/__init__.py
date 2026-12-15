@@ -10,6 +10,7 @@ from .oom_replay import OOMReplayReport, ReplayAttempt, ReplayConfig, replay_oom
 from .memory_growth import MemoryGrowthReport, MemorySample, check_memory_growth
 from .dataloader import LoaderConfig, LoaderDiagnosis, LoaderReport, LoaderResult, LoaderTrial, benchmark_dataloader
 from .prefetch import prefetch_to_device
+from .resident import ResidentBatches, ResidentBatchReport, ResidentBatchTrial, resident_batches, tune_resident_batches
 from .image_cache import DecodedImageCache
 from .adamw import AdamWPairedSpeed, AdamWResult, AdamWTuningReport, tune_adamw
 from .adamw8bit import AdamW8bitQuality, AdamW8bitResult, AdamW8bitReport, tune_adamw8bit
@@ -69,6 +70,11 @@ __all__ = [
     "LoaderTrial",
     "benchmark_dataloader",
     "prefetch_to_device",
+    "ResidentBatches",
+    "ResidentBatchReport",
+    "ResidentBatchTrial",
+    "resident_batches",
+    "tune_resident_batches",
     "DecodedImageCache",
     "AdamWResult",
     "AdamWPairedSpeed",

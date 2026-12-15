@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.17.0 · 2026-12-15
+
+### Added
+
+- `resident_batches()` keeps dense CPU tensors resident on a selected CUDA device under a native PyTorch allocator cap and gathers shuffled batches by index.
+- `tune_resident_batches()` checks matched updates and recommends residency only when complete paired trials beat a tuned pinned loader by the required margin and stay within the VRAM budget. It reports bulk upload time and per-pair break-even.
+
+### Benchmarks
+
+- On the RTX 5060 Laptop GPU, prototype GPU residency was 13.1% faster on Fashion-MNIST and 6.1% faster on Red Wine Quality by median paired comparison with the tuned pinned loader. It won four of six pairs in each follow-up and matched weights, buffers, and AdamW state.
+- The public tuner rerun on Red Wine measured an 8.1% median paired gain, with both modes at 66 MiB peak reserved under a 96 MiB budget. Four of six pairs cleared the 5% speed gate, and the update audit passed.
+
 ## 0.16.0 · 2026-12-15
 
 ### Added

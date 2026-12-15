@@ -125,6 +125,44 @@ The iterator preserves batch order and stages at most one extra batch on a separ
 
 To try reusable GPU buffers, pass `reuse_buffers=True`. Matching contiguous tensors without gradients rotate through two GPU slots. A smaller final batch or a change in shape or dtype gets a matching allocation. The yielded tensors are temporary. Complete their forward and backward work on the consumer stream before advancing, and clone any input or view you want to retain for later.
 
+### Tune GPU-resident batching
+
+For small fixed-shape tensor datasets, `tune_resident_batches()` compares a tuned pinned CPU loader with uploading the dataset once and gathering batches on CUDA. Supply your best pinned-loader configuration. Both modes train on the same shuffled orders and use the same callback and fresh model and optimizer state. Move any shared transforms into that CUDA callback so the loader yields the raw tensors in index order.
+
+```python
+import torch
+from torch.utils.data import DataLoader, TensorDataset
+from batchmargin import resident_batches, tune_resident_batches
+
+# features and labels are dense CPU tensors aligned along their sample axis.
+dataset = TensorDataset(features, labels)
+
+def make_pinned_loader(batches):
+    return DataLoader(
+        dataset, batch_sampler=batches, pin_memory=True,
+        num_workers=best_workers, persistent_workers=best_workers > 0,
+    )
+
+# make_state() returns a fresh CUDA model and optimizer.
+# train_step(model, optimizer, batch) performs an update on the CUDA batch.
+budget = 512 * 2**20
+report = tune_resident_batches(
+    (features, labels), make_pinned_loader, make_state, train_step,
+    batch_size=128, budget_bytes=budget,
+)
+print(report.summary())
+
+if report.recommends_resident:
+    with resident_batches(features, labels, budget_bytes=budget) as resident:
+        model, optimizer = make_state()
+        for _ in range(num_epochs):
+            order = torch.randperm(len(dataset))
+            for batch in resident.epoch(order, batch_size=128):
+                train_step(model, optimizer, batch)
+```
+
+The default gate requires all trials to complete under the cap, a matching short training audit, and at least a 5% speedup in two thirds of the paired trials. The report includes absolute peak allocated and reserved VRAM, one-time data upload, and break-even estimates for pairs with a speed gain. Per-epoch index uploads count toward resident timing. The native PyTorch allocator cap covers this process on the selected CUDA device, including training allocations, and the previous cap is restored on exit. Keep the original CPU data for fallback if a later run runs out of memory.
+
 ### Cache decoded images and augment them online
 
 Install the image extra with `python -m pip install "batchmargin[images]>=0.7.0"` or use `python -m pip install -e ".[images]"` from the checkout. `DecodedImageCache` decodes images once into a shared CPU pixel buffer. Set `max_bytes` in bytes. Images that do not fit are decoded from the source on demand. A zero budget runs the same pipeline with caching off.
@@ -658,6 +696,22 @@ Putting only BatchNorm in eval mode kept its running statistics fixed while its 
 The three-candidate sweeps with BatchNorm in eval mode took a median of 2.46 s on Fashion-MNIST and 2.47 s on Red Wine Quality. The first Fashion-MNIST sweep took 9.07 s.
 
 At a tighter **110 MiB reserved VRAM budget**, Fashion-MNIST with BatchNorm still in eval mode selected **two microbatches of 32** in all three verified-fit runs. All 10 gradient tensors and the registered buffers matched. Median tuning time was **0.364 s**, including the audit. The first run took 5.27 s. For steady-state timing at a higher budget, batch 64 ran at 18,677 images/s with 108.7 / 132 MiB peak allocated / reserved. The split ran at 12,509 images/s with 87.1 / 102 MiB. It saved 30 MiB of reserved VRAM (23%) at a median paired throughput cost of 33%. The short fixed-batch tests did not measure held-out quality.
+
+### GPU-resident batches on the RTX 5060
+
+Fashion-MNIST used all 60,000 images, a small FP32 CNN and batch 64. Red Wine Quality used all 1,599 rows, a FP32 MLP and batch 128. Both used AdamW, matched shuffled orders and vectorized pinned collation with zero workers, selected over two workers in the pilot. Each row shows median throughput and peak PyTorch VRAM. Per-batch transfers are part of timing.
+
+| Workload and loading mode | Median samples/s | Peak allocated / reserved VRAM | Bulk upload |
+| --- | ---: | ---: | ---: |
+| Fashion-MNIST pinned, six-pair follow-up | 14,826 | 113.3 / 160 MiB | — |
+| Fashion-MNIST resident, six-pair follow-up | 16,278 | 159.2 / 206 MiB | 10.21 ms |
+| Red Wine pinned | 43,775 | 64.9 / 66 MiB | — |
+| Red Wine BatchMargin prefetch | 41,091 | 64.9 / 130 MiB | — |
+| Red Wine resident | 46,990 | 65.4 / 66 MiB | 0.44 ms |
+
+Resident batching won four of six pairs against the tuned pinned loader in each workload. The median paired gains were 13.1% on Fashion-MNIST and 6.1% on Red Wine. The upload paid back in 0.014–0.022 and 0.035–0.255 epochs in the respective wins. In the earlier three-way Fashion-MNIST sweep, resident batching beat prefetch in all three pairs by a 13.2% median paired gain. On Red Wine, it beat prefetch in five of six pairs by a 12.4% median paired gain. These are prototype measurements with the timed index orders uploaded up front. The tested modes matched model weights, buffers, and AdamW state bit for bit.
+
+The public tuner rerun on Red Wine used a 96 MiB cap and measured 38,279 rows/s pinned versus 40,347 resident, both at 66 MiB peak reserved. The paired median gain was 8.1%, with four of six pairs clearing 5%. The update audit passed, so the tuner recommended residency. Median upload break-even in faster pairs was 0.451 epochs.
 
 ### Paired AdamW tuning on a ViT
 

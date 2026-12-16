@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.18.0 · 2026-12-16
+
+### Added
+
+- `tune_cuda_graph()` compares captured training with eager execution using paired measurements, a CUDA allocator cap, and a final training-state audit.
+- `cuda_graph_step()` captures eligible full batches and runs short batches eagerly. It reports capture costs through the tuner, including the estimated number of updates needed to break even.
+
+### Benchmarks
+
+- On an RTX 5060 Laptop GPU, the six-pair prototype measured 8.79× median paired speedup on the Red Wine Quality MLP and 2.99× on the Fashion-MNIST CNN. Model weights, buffers, and AdamW state matched bit for bit in all 12 pairs.
+- The public tuner also recommended replay for both workloads. Its graph trials peaked at 134 MiB reserved on Red Wine and 318 MiB on Fashion-MNIST under the 768 and 1,536 MiB caps, respectively.
+
 ## 0.17.0 · 2026-12-15
 
 ### Added

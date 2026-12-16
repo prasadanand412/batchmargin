@@ -26,7 +26,7 @@ def _target(device: str) -> TorchDevice:
 
     target = torch.device(device)
     if target.type != "cuda" or not torch.cuda.is_available():
-        raise ValueError("Resident batching requires an available CUDA device.")
+        raise ValueError("An available CUDA device is required.")
     return target if target.index is not None else torch.device("cuda", torch.cuda.current_device())
 
 
@@ -51,7 +51,7 @@ def _memory_cap(budget: int, device: TorchDevice):
     import torch
 
     if torch.cuda.get_allocator_backend() != "native":
-        raise ValueError("Resident batching requires the native PyTorch CUDA allocator for its memory cap.")
+        raise ValueError("The VRAM cap requires the native PyTorch CUDA allocator.")
     if torch.cuda.memory_reserved(device) > budget:
         raise _BudgetExceeded("Existing PyTorch reservations already exceed the budget.")
     previous = torch.cuda.get_per_process_memory_fraction(device)

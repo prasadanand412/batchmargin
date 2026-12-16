@@ -163,6 +163,50 @@ if report.recommends_resident:
 
 The default gate requires all trials to complete under the cap, a matching short training audit, and at least a 5% speedup in two thirds of the paired trials. The report includes absolute peak allocated and reserved VRAM, one-time data upload, and break-even estimates for pairs with a speed gain. Per-epoch index uploads count toward resident timing. The native PyTorch allocator cap covers this process on the selected CUDA device, including training allocations, and the previous cap is restored on exit. Keep the original CPU data for fallback if a later run runs out of memory.
 
+### Tune CUDA Graph training
+
+`tune_cuda_graph()` compares eager training and CUDA Graph replay using a fresh model, optimizer, and batch iterator for each trial. Supply a graph-safe training step. For AdamW, use `capturable=True` and keep gradient buffers in place with `zero_grad(set_to_none=False)`. Put data-dependent control flow, scalar reads, scheduling, and logging outside the captured step. Use dense CUDA tensors with a fixed full-batch shape. Short batches with matching dtype and trailing dimensions use eager execution.
+
+```python
+from itertools import chain, islice
+
+import torch
+from batchmargin import cuda_graph_step, tune_cuda_graph
+
+budget = 1536 * 2**20
+
+def make_state():
+    model = build_model().cuda()
+    return model, torch.optim.AdamW(model.parameters(), lr=1e-3, foreach=True, capturable=True)
+
+def train_step(model, optimizer, batch):
+    inputs, labels = batch
+    optimizer.zero_grad(set_to_none=False)
+    loss_fn(model(inputs), labels).backward()
+    optimizer.step()
+
+# cuda_batches() returns CUDA tensor tuples in a reproducible order and starts full-size.
+report = tune_cuda_graph(
+    make_state, cuda_batches, train_step,
+    budget_bytes=budget, warmup_steps=8, measured_steps=64,
+)
+print(report.summary())
+
+if report.recommends_graph:
+    model, optimizer = make_state()
+    batches = iter(cuda_batches())
+    example = next(batches)
+    warmup = islice(chain((example,), batches), 8)
+    with cuda_graph_step(
+        lambda batch: train_step(model, optimizer, batch),
+        example, warmup, budget_bytes=budget,
+    ) as step:
+        for batch in batches:
+            step(batch)
+```
+
+The default recommendation requires complete trials under the native allocator cap, matching final model, buffer, and optimizer state, and a gain of at least 5% in two thirds of the pairs. Capture setup and the estimated break-even update count are reported separately. The public context runs the supplied warmup batches as real training updates and restores the previous cap on exit. Use the returned step sequentially on the context's entry stream. Recreate state if a user-supplied capture fails after warmup. A short batch keeps its original row count and loss.
+
 ### Cache decoded images and augment them online
 
 Install the image extra with `python -m pip install "batchmargin[images]>=0.7.0"` or use `python -m pip install -e ".[images]"` from the checkout. `DecodedImageCache` decodes images once into a shared CPU pixel buffer. Set `max_bytes` in bytes. Images that do not fit are decoded from the source on demand. A zero budget runs the same pipeline with caching off.
@@ -712,6 +756,19 @@ Fashion-MNIST used all 60,000 images, a small FP32 CNN and batch 64. Red Wine Qu
 Resident batching won four of six pairs against the tuned pinned loader in each workload. The median paired gains were 13.1% on Fashion-MNIST and 6.1% on Red Wine. The upload paid back in 0.014–0.022 and 0.035–0.255 epochs in the respective wins. In the earlier three-way Fashion-MNIST sweep, resident batching beat prefetch in all three pairs by a 13.2% median paired gain. On Red Wine, it beat prefetch in five of six pairs by a 12.4% median paired gain. These are prototype measurements with the timed index orders uploaded up front. The tested modes matched model weights, buffers, and AdamW state bit for bit.
 
 The public tuner rerun on Red Wine used a 96 MiB cap and measured 38,279 rows/s pinned versus 40,347 resident, both at 66 MiB peak reserved. The paired median gain was 8.1%, with four of six pairs clearing 5%. The update audit passed, so the tuner recommended residency. Median upload break-even in faster pairs was 0.451 epochs.
+
+### CUDA Graph replay on the RTX 5060
+
+Six paired trials per workload used GPU-resident data, FP32, identical capturable foreach AdamW settings, and in-place gradient zeroing. Replay timing includes gathering each batch, copying it to the fixed input buffers, and running short tails eagerly. Memory includes training setup and resident inputs.
+
+| Workload | Eager median samples/s | Graph median samples/s | Eager peak allocated / reserved | Graph peak allocated / reserved | Median capture setup | Break-even updates |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Red Wine Quality MLP, batch 128 | 32,346 | 291,823 | 449.4 / 452 MiB | 449.4 / 454 MiB | 4.02 ms | 1–3 |
+| Fashion-MNIST CNN, batch 64 | 14,786 | 44,126 | 926.7 / 1,068 MiB | 926.7 / 1,012 MiB | 4.93 ms | 2–3 |
+
+Graph replay won every pair, with median paired speedups of 8.79× for Red Wine and 2.99× for Fashion-MNIST. Model weights, buffers, and AdamW state matched bit for bit in all 12 pairs.
+
+The public tuner recommended replay in three additional paired trials per workload. Under a 768 MiB cap, Red Wine reached 288,270 rows/s versus 34,850 eager and peaked at 134 MiB reserved. Under a 1,536 MiB cap, Fashion-MNIST reached 44,207 images/s versus 14,719 eager and peaked at 318 MiB reserved. Both training-state audits passed.
 
 ### Paired AdamW tuning on a ViT
 

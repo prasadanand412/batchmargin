@@ -10,6 +10,7 @@ from .oom_replay import OOMReplayReport, ReplayAttempt, ReplayConfig, replay_oom
 from .memory_growth import MemoryGrowthReport, MemorySample, check_memory_growth
 from .dataloader import LoaderConfig, LoaderDiagnosis, LoaderReport, LoaderResult, LoaderTrial, benchmark_dataloader
 from .prefetch import prefetch_to_device
+from .cuda_graph import CUDAGraphReport, CUDAGraphTrial, cuda_graph_step, tune_cuda_graph
 from .resident import ResidentBatches, ResidentBatchReport, ResidentBatchTrial, resident_batches, tune_resident_batches
 from .image_cache import DecodedImageCache
 from .adamw import AdamWPairedSpeed, AdamWResult, AdamWTuningReport, tune_adamw
@@ -70,6 +71,10 @@ __all__ = [
     "LoaderTrial",
     "benchmark_dataloader",
     "prefetch_to_device",
+    "CUDAGraphReport",
+    "CUDAGraphTrial",
+    "cuda_graph_step",
+    "tune_cuda_graph",
     "ResidentBatches",
     "ResidentBatchReport",
     "ResidentBatchTrial",

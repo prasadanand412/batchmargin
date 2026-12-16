@@ -10,6 +10,7 @@ from .oom_replay import OOMReplayReport, ReplayAttempt, ReplayConfig, replay_oom
 from .memory_growth import MemoryGrowthReport, MemorySample, check_memory_growth
 from .dataloader import LoaderConfig, LoaderDiagnosis, LoaderReport, LoaderResult, LoaderTrial, benchmark_dataloader
 from .prefetch import prefetch_to_device
+from .chunked_ce import ChunkedCEAudit, ChunkedCEReport, ChunkedCEResult, ChunkedCETrial, chunked_linear_cross_entropy, tune_chunked_cross_entropy
 from .cuda_graph import CUDAGraphReport, CUDAGraphTrial, cuda_graph_step, tune_cuda_graph
 from .resident import ResidentBatches, ResidentBatchReport, ResidentBatchTrial, resident_batches, tune_resident_batches
 from .image_cache import DecodedImageCache
@@ -71,6 +72,12 @@ __all__ = [
     "LoaderTrial",
     "benchmark_dataloader",
     "prefetch_to_device",
+    "ChunkedCEAudit",
+    "ChunkedCEReport",
+    "ChunkedCEResult",
+    "ChunkedCETrial",
+    "chunked_linear_cross_entropy",
+    "tune_chunked_cross_entropy",
     "CUDAGraphReport",
     "CUDAGraphTrial",
     "cuda_graph_step",

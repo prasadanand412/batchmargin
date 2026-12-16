@@ -618,6 +618,40 @@ The CLI imports your workload file. Use a trusted file with a `make_precision_wo
 
 To apply the result in a training loop, use `with precision_settings(report.recommended.mode) as autocast_dtype:` around the run. Use `torch.autocast("cuda", dtype=autocast_dtype, enabled=autocast_dtype is not None)` around the forward and loss only. Use a `GradScaler` for FP16 updates. The context restores PyTorch precision flags on exit. Run the tuner in a process without concurrent training because those flags apply across the process.
 
+## Tune chunked cross-entropy
+
+`tune_chunked_cross_entropy()` keeps standard cross-entropy when every trial fits the supplied native CUDA allocator cap. If standard exceeds the cap, it compares chunk sizes and recommends the fastest candidate that completes every trial and passes the loss, gradient, and optimizer-update checks.
+
+```python
+from batchmargin import (
+    OneBatchRun, chunked_linear_cross_entropy, tune_chunked_cross_entropy,
+)
+
+def make_run(chunk_size):
+    model, optimizer = make_state()  # Fresh CUDA state from the same checkpoint.
+
+    def loss():
+        features = model.features(input_ids).bfloat16()
+        return chunked_linear_cross_entropy(
+            features, model.lm_head.weight.bfloat16(), labels,
+            chunk_size=chunk_size, ignore_index=-100,
+        )
+
+    return OneBatchRun(model, optimizer, loss)
+
+report = tune_chunked_cross_entropy(
+    make_run, (256, 512, 1024), tokens=labels.numel(),
+    budget_bytes=3_000 * 2**20, audit_budget_bytes=4_000 * 2**20,
+)
+print(report.summary())
+if report.recommended is not None:
+    chosen = report.recommended.chunk_size  # None selects standard cross-entropy.
+```
+
+Pass the recommendation to `chunked_linear_cross_entropy()` in your training loop. It accepts BF16 or FP32 features and weight for a bias-free linear head, plus aligned integer labels. It computes mean cross-entropy in FP32, excludes ignored labels, and recomputes chunks for first-order backward. Keep data, optimizer settings, and the initial state matched between factories.
+
+The audit uses the same effective batch as timing. It can use a separate larger cap because it needs a full-logit reference. If that reference cannot run, the tuner returns no verified recommendation. By default it allows an absolute loss difference of 0.001 and a 1% global relative L2 difference for gradients and weight updates.
+
 ## Diagnose training memory and OOMs
 
 ```python
@@ -769,6 +803,21 @@ Six paired trials per workload used GPU-resident data, FP32, identical capturabl
 Graph replay won every pair, with median paired speedups of 8.79× for Red Wine and 2.99× for Fashion-MNIST. Model weights, buffers, and AdamW state matched bit for bit in all 12 pairs.
 
 The public tuner recommended replay in three additional paired trials per workload. Under a 768 MiB cap, Red Wine reached 288,270 rows/s versus 34,850 eager and peaked at 134 MiB reserved. Under a 1,536 MiB cap, Fashion-MNIST reached 44,207 images/s versus 14,719 eager and peaked at 318 MiB reserved. Both training-state audits passed.
+
+### Chunked cross-entropy on the RTX 5060
+
+A 37.8M-parameter Transformer used synthetic token batches, a 32,768-token vocabulary, BF16 matmuls, FP32 loss, and matched fused AdamW state. Four timing rounds used 4,096 tokens under a 3,000 MiB allocator cap. All modes returned loss 10.230402 in the matched one-update audit.
+
+| Loss | Median tokens/s | Peak allocated / reserved at 4,096 | Relative gradient / update error | Largest tested fit at 3,000 MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Standard | 103,263 | 2,456 / 2,482 MiB | Reference | 5,120 |
+| 256-token chunks | 71,349 | 860 / 946 MiB | 0.28% / 0.23% | 63,488 |
+| 512-token chunks | 79,025 | 988 / 1,042 MiB | 1.17% / 0.48% | 63,488 |
+| 1,024-token chunks | 82,628 | 1,244 / 1,394 MiB | 0.37% / 0.27% | 53,248 |
+
+The 512-token choice exceeded the 1% gradient threshold in that audit. The capacity tests confirmed each reported fit across two fresh trials of two updates. The next tested sizes ran out of memory. The largest batch sizes describe allocator fit, with numerical agreement measured at 4,096 tokens.
+
+In the public tuner rerun at 4,096 tokens, standard loss ran out of memory under the 1,800 MiB cap. A separate 3,000 MiB audit captured its full-logit reference. The tuner selected 1,024-token chunks at 80,647 tokens/s and 1,266 MiB peak reserved, with 0.37% gradient error and 0.27% update error. The faster eligible chunk cleared every timed repeat.
 
 ### Paired AdamW tuning on a ViT
 

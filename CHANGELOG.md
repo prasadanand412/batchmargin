@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.19.0 · 2026-12-16
+
+### Added
+
+- `chunked_linear_cross_entropy()` computes bias-free linear cross-entropy in token chunks and recomputes logits during backward.
+- `tune_chunked_cross_entropy()` keeps standard loss when it fits the VRAM cap. Otherwise, it picks the fastest fitting chunk that passes a same-batch loss, gradient, and optimizer-update audit.
+
+### Benchmarks
+
+- On an RTX 5060 Laptop GPU, the public tuner selected 1,024-token chunks at 80,647 tokens/s and 1,266 MiB peak reserved when the full-logit loss ran out of memory under a 1,800 MiB cap. The loss matched, with 0.37% global relative gradient error and 0.27% weight-update error.
+- In a separate 3,000 MiB capacity sweep, 256-token chunks fit 63,488 tokens per update, compared with 5,120 for the full-logit loss. Agreement was audited at 4,096 tokens.
+
 ## 0.18.0 · 2026-12-16
 
 ### Added

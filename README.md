@@ -697,6 +697,51 @@ if report.recommended is not None:
 
 The helper zeros gradients and steps the optimizer once per effective batch. Each microbatch contributes according to its number of valid target tokens, including when the last microbatch is short. The callback must return mean cross-entropy over the nonignored targets in its slice. Throughput counts processed token slots, including padding. Compare with matched inputs, initial weights, optimizer state, and settings in an idle process. The audit covers the tested batch and parameter update. Validate on representative batches before applying a recommendation to variable-length data, stochastic layers, or models with batch-dependent behavior. Keep schedulers, gradient scaling, and distributed training in your own loop.
 
+## Tune the attention backend
+
+`tune_attention_backend()` compares your current PyTorch attention path with forced cuDNN scaled dot-product attention. The factory can use different checkpoint policies for the two modes, such as default attention with selective checkpointing and cuDNN without checkpointing. Match the starting checkpoint, optimizer, effective batch, precision, and batch order within each seed.
+
+cuDNN must complete every paired timing trial under the native CUDA allocator cap and meet the speed threshold in at least two thirds of pairs. The default threshold is 5%. The held-out macro AP callback is required for a cuDNN recommendation. The tuner runs equal numbers of optimizer updates and requires the entire two-sided paired 95% interval for cuDNN minus default to fit inside ±1 percentage point. A confidence interval that crosses the margin retains the default path if that path fit.
+
+```python
+from batchmargin import AttentionBackendRun, attention_backend, tune_attention_backend
+
+def make_run(backend, seed):
+    model, optimizer = load_fresh_checkpoint(seed)
+    if backend == "default":
+        enable_selective_checkpointing(model)
+    batches = iter(training_batches(seed))
+
+    def step():
+        # Zero gradients, accumulate over two microbatches of 32,
+        # step the optimizer once, and return the scalar loss tensor.
+        return train_one_update(model, optimizer, next(batches))
+
+    return AttentionBackendRun(model, optimizer, step)
+
+def evaluate_ap(model, seed):
+    model.eval()
+    return macro_ap_on_fixed_holdout(model)  # Return AP on the [0, 1] scale.
+
+report = tune_attention_backend(
+    make_run,
+    samples_per_update=64,
+    budget_bytes=3_000 * 2**20,
+    evaluate_ap=evaluate_ap,
+    quality_updates=80,
+    quality_seeds=(42, 43, 44, 45, 46),
+)
+print(report.summary())
+
+if report.recommended is not None:
+    run = make_run(report.recommended, seed=42)
+    with attention_backend(report.recommended):
+        for _ in range(training_updates):
+            run.step()
+```
+
+Supply enough batches for the larger of the timed or held-out update counts. Each training callback must complete one optimizer update, keep gradients available for the audit, and avoid skipped loss-scaling steps. The evaluator uses the same inference settings and held-out split in both arms. The tuner verifies cuDNN backward dispatch and reports per-tensor gradient and weight-update mismatches separately from the held-out gate. To audit a later update, pass `make_audit_run` with the same signature and load a shared later checkpoint and batch. Situations that require matching individual updates should check `report.audit.update_mismatches` before switching.
+
 ## Diagnose training memory and OOMs
 
 ```python
@@ -875,6 +920,19 @@ The development tuner ran a 37.8M-parameter synthetic Transformer on an RTX 5060
 | 1 × 16,384 | 1,024 | 84,835 | 1,563.0 / 1,652 MiB | 0.423% / 0.544% |
 
 All three passed the audits. The tuner selected full logits at 4 × 4,096 under this cap. The 2 × 8,192 setup used 38.0% less peak reserved VRAM and ran 18.5% slower. In the preceding matched experiment, the full-logit and 1 × 16,384 chunked setups reached held-out mean token NLL of 10.552146 and 10.551950 after 48 equal updates over three matched seeds on independent synthetic tokens.
+
+### Attention backend tuning on the RTX 5060
+
+Four paired trials on the 320 × 320 DENTEX ViT used BF16, fused AdamW, 2 × 32 images per update, and a 3,000 MiB native allocator cap. Each arm replayed 52 distinct batches from 256 images, with four warmup and 48 timed updates. The longer paired run measured a 7.0% median speed gain for plain cuDNN, with wins in all four pairs.
+
+| Training path | Median images/s | Peak allocated / reserved VRAM | OOMs |
+|---|---:|---:|---:|
+| Default attention, selective checkpointing | 298.7 | 2,562.3 / 2,896 MiB | 0/4 |
+| cuDNN attention, checkpointing off | 318.4 | 2,726.3 / 2,982 MiB | 0/4 |
+
+Both paths then completed 80 updates per seed across five matched seeds and were evaluated on the same 138-image holdout. Mean macro AP was 48.405% for default selective and 48.404% for plain cuDNN. The paired 95% interval for the difference was **−0.045 to +0.043 percentage points**, inside the ±1-point margin. The held-out result applies to the tested training recipe and split.
+
+On matched replays at updates 1, 25, and 52, all 152 gradient tensors passed the BF16 audit. At update 52, 130 of 152 weight-update tensors passed, with a worst relative error of 36.7%. Treat the update disagreement as a separate result when choosing a backend.
 
 ### Paired AdamW tuning on a ViT
 

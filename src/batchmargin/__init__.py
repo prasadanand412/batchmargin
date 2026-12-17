@@ -19,6 +19,10 @@ from .loss_accumulation import (
     accumulated_cross_entropy_step,
     tune_loss_accumulation,
 )
+from .attention import (
+    AttentionBackendAudit, AttentionBackendQuality, AttentionBackendReport,
+    AttentionBackendRun, AttentionBackendTrial, attention_backend, tune_attention_backend,
+)
 from .cuda_graph import CUDAGraphReport, CUDAGraphTrial, cuda_graph_step, tune_cuda_graph
 from .resident import ResidentBatches, ResidentBatchReport, ResidentBatchTrial, resident_batches, tune_resident_batches
 from .image_cache import DecodedImageCache
@@ -92,6 +96,13 @@ __all__ = [
     "LossAccumulationRun",
     "accumulated_cross_entropy_step",
     "tune_loss_accumulation",
+    "AttentionBackendAudit",
+    "AttentionBackendQuality",
+    "AttentionBackendReport",
+    "AttentionBackendRun",
+    "AttentionBackendTrial",
+    "attention_backend",
+    "tune_attention_backend",
     "CUDAGraphReport",
     "CUDAGraphTrial",
     "cuda_graph_step",

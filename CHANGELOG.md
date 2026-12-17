@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.21.0 · 2026-12-17
+
+### Added
+
+- `tune_attention_backend()` optionally recommends cuDNN SDPA after paired throughput, VRAM, and held-out macro AP checks. It reports gradient and optimizer-update mismatches separately.
+- `attention_backend()` applies the selected attention backend for a training scope.
+
+### Benchmarks
+
+- On an RTX 5060 Laptop GPU, plain cuDNN won all four paired DENTEX ViT runs at 320 px with BF16 and 2 × 32 images per update. It reached 318.4 images/s and 2,982 MiB peak reserved under a 3,000 MiB cap. The paired speed gain over default attention with selective checkpointing was 7.0%.
+- After 80 updates on each of five matched seeds, the held-out macro AP difference had a paired 95% interval of −0.045 to +0.043 percentage points. The separate same-state replay flagged 22 of 152 weight-update tensors at update 52.
+
 ## 0.20.0 · 2026-12-17
 
 ### Added

@@ -184,7 +184,7 @@ def _relative(reference, candidate) -> float:
     return sqrt(error / max(norm, 1e-24))
 
 
-def _time_updates(prepare, target, budget_bytes, warmup_steps, measured_steps, tokens):
+def _time_updates(prepare, target, budget_bytes, warmup_steps, measured_steps, tokens, *, step_context=nullcontext):
     import torch
 
     _reset(target)
@@ -192,13 +192,14 @@ def _time_updates(prepare, target, budget_bytes, warmup_steps, measured_steps, t
     try:
         with _memory_cap(budget_bytes, target):
             _, step = prepare()
-            for _ in range(warmup_steps):
-                step()
-            torch.cuda.synchronize(target)
-            start = perf_counter()
-            losses = [step() for _ in range(measured_steps)]
-            torch.cuda.synchronize(target)
-            elapsed = perf_counter() - start
+            with step_context():
+                for _ in range(warmup_steps):
+                    step()
+                torch.cuda.synchronize(target)
+                start = perf_counter()
+                losses = [step() for _ in range(measured_steps)]
+                torch.cuda.synchronize(target)
+                elapsed = perf_counter() - start
             value = float(losses[-1])
             if not bool(torch.stack(losses).isfinite().all()):
                 status, value = "nonfinite_loss", None

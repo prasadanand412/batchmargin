@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.20.0 · 2026-12-17
+
+### Added
+
+- `tune_loss_accumulation()` compares loss chunk sizes and gradient accumulation splits at a fixed effective token count. It picks the fastest candidate that fits the VRAM cap and passes same-batch loss, gradient, and optimizer-update checks.
+- `accumulated_cross_entropy_step()` applies a selected configuration and weights each microbatch by its valid-token count.
+
+### Benchmarks
+
+- On an RTX 5060 Laptop GPU at 16,384 tokens per update under a 3,000 MiB cap, the joint tuner selected four full-logit microbatches at 104,096 tokens/s and 2,484 MiB peak reserved. The 1,024-token chunk with two microbatches used 1,540 MiB peak reserved at 84,813 tokens/s. All setups passed the loss, gradient, and update checks.
+
 ## 0.19.0 · 2026-12-16
 
 ### Added

@@ -184,6 +184,66 @@ def _relative(reference, candidate) -> float:
     return sqrt(error / max(norm, 1e-24))
 
 
+def _time_updates(prepare, target, budget_bytes, warmup_steps, measured_steps, tokens):
+    import torch
+
+    _reset(target)
+    status, value, elapsed = "ok", None, None
+    try:
+        with _memory_cap(budget_bytes, target):
+            _, step = prepare()
+            for _ in range(warmup_steps):
+                step()
+            torch.cuda.synchronize(target)
+            start = perf_counter()
+            losses = [step() for _ in range(measured_steps)]
+            torch.cuda.synchronize(target)
+            elapsed = perf_counter() - start
+            value = float(losses[-1])
+            if not bool(torch.stack(losses).isfinite().all()):
+                status, value = "nonfinite_loss", None
+    except _BudgetExceeded:
+        status = "over_budget"
+    except torch.cuda.OutOfMemoryError:
+        status = "oom"
+    reserved = torch.cuda.max_memory_reserved(target)
+    if status == "ok" and reserved > budget_bytes:
+        status = "over_budget"
+    rate = tokens * measured_steps / elapsed if status == "ok" else None
+    return ChunkedCETrial(status, rate, torch.cuda.max_memory_allocated(target), reserved, value)
+
+def _capture_update(prepare, target, audit_budget_bytes):
+    import torch
+
+    _reset(target)
+    try:
+        with (_memory_cap(audit_budget_bytes, target) if audit_budget_bytes is not None else nullcontext()):
+            model, step = prepare()
+            params = dict(model.named_parameters())
+            if not params:
+                return None
+            original = {name: p.detach().to("cpu", torch.float32, copy=True) for name, p in params.items()}
+            loss = float(step())
+            grads = {name: p.grad.detach().to("cpu", torch.float32, copy=True)
+                     for name, p in params.items() if p.grad is not None}
+            changes = {name: p.detach().to("cpu", torch.float32, copy=True).sub_(original[name])
+                       for name, p in params.items()}
+            return loss, original, grads, changes
+    except (_BudgetExceeded, torch.cuda.OutOfMemoryError):
+        return None
+
+def _compare_updates(reference, candidate, limits):
+    import torch
+
+    loss, initial, grads, changes = candidate
+    same_start = initial.keys() == reference[1].keys() and all(
+        torch.equal(value, reference[1][name]) for name, value in initial.items()
+    )
+    errors = (abs(loss - reference[0]), _relative(reference[2], grads), _relative(reference[3], changes))
+    passed = same_start and all(error <= limit for error, limit in zip(errors, limits, strict=True))
+    return ChunkedCEAudit(loss, *errors, passed)
+
+
 def tune_chunked_cross_entropy(
     make_run: Callable[[int | None], OneBatchRun],
     chunk_sizes: Iterable[int] = (256, 512, 1024),
@@ -235,51 +295,17 @@ def tune_chunked_cross_entropy(
         run.optimizer.step()
         return loss.detach()
 
+    def prepare(chunk):
+        run = make_run(chunk)
+        return run.model, lambda: update(run)
+
     def timing(chunk, repeat):
-        _reset(target)
         seed_trial(repeat)
-        status, value, elapsed = "ok", None, None
-        try:
-            with _memory_cap(budget_bytes, target):
-                run = make_run(chunk)
-                for _ in range(warmup_steps):
-                    update(run)
-                torch.cuda.synchronize(target)
-                start = perf_counter()
-                losses = [update(run) for _ in range(measured_steps)]
-                torch.cuda.synchronize(target)
-                elapsed = perf_counter() - start
-                value = float(losses[-1])
-                if not bool(torch.stack(losses).isfinite().all()):
-                    status, value = "nonfinite_loss", None
-        except _BudgetExceeded:
-            status = "over_budget"
-        except torch.cuda.OutOfMemoryError:
-            status = "oom"
-        reserved = torch.cuda.max_memory_reserved(target)
-        if status == "ok" and reserved > budget_bytes:
-            status = "over_budget"
-        rate = tokens * measured_steps / elapsed if status == "ok" else None
-        return ChunkedCETrial(status, rate, torch.cuda.max_memory_allocated(target), reserved, value)
+        return _time_updates(lambda: prepare(chunk), target, budget_bytes, warmup_steps, measured_steps, tokens)
 
     def audit(chunk):
-        _reset(target)
         seed_trial(0)
-        try:
-            with (_memory_cap(audit_budget_bytes, target) if audit_budget_bytes is not None else nullcontext()):
-                run = make_run(chunk)
-                params = dict(run.model.named_parameters())
-                if not params:
-                    return None
-                original = {name: p.detach().to("cpu", torch.float32, copy=True) for name, p in params.items()}
-                loss = float(update(run))
-                grads = {name: p.grad.detach().to("cpu", torch.float32, copy=True)
-                         for name, p in params.items() if p.grad is not None}
-                changes = {name: p.detach().to("cpu", torch.float32, copy=True).sub_(original[name])
-                           for name, p in params.items()}
-                return loss, original, grads, changes
-        except (_BudgetExceeded, torch.cuda.OutOfMemoryError):
-            return None
+        return _capture_update(lambda: prepare(chunk), target, audit_budget_bytes)
 
     with torch.random.fork_rng(devices=[target.index]), torch.cuda.device(target), torch.enable_grad():
         baseline = ChunkedCEResult(None, tuple(timing(None, repeat) for repeat in range(repeats)))
@@ -304,16 +330,8 @@ def tune_chunked_cross_entropy(
             if all(row.status == "ok" for row in rows):
                 candidate = audit(size)
                 if candidate is not None:
-                    loss, initial, grads, changes = candidate
-                    same_start = initial.keys() == reference[1].keys() and all(
-                        torch.equal(value, reference[1][name]) for name, value in initial.items()
-                    )
-                    errors = (abs(loss - reference[0]), _relative(reference[2], grads), _relative(reference[3], changes))
-                    passed = same_start and all(error <= limit for error, limit in zip(
-                        errors, (loss_atol, max_gradient_error, max_update_error), strict=True,
-                    ))
-                    metrics = ChunkedCEAudit(loss, *errors, passed)
-                    del candidate, initial, grads, changes
+                    metrics = _compare_updates(reference, candidate, (loss_atol, max_gradient_error, max_update_error))
+                    del candidate
             results.append(ChunkedCEResult(size, rows, metrics))
     candidates = (row for row in results if row.fits and row.audit is not None and row.audit.passed)
     chosen = max(candidates, key=lambda row: row.median_tokens_per_second, default=None)

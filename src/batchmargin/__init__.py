@@ -11,6 +11,14 @@ from .memory_growth import MemoryGrowthReport, MemorySample, check_memory_growth
 from .dataloader import LoaderConfig, LoaderDiagnosis, LoaderReport, LoaderResult, LoaderTrial, benchmark_dataloader
 from .prefetch import prefetch_to_device
 from .chunked_ce import ChunkedCEAudit, ChunkedCEReport, ChunkedCEResult, ChunkedCETrial, chunked_linear_cross_entropy, tune_chunked_cross_entropy
+from .loss_accumulation import (
+    LossAccumulationConfig,
+    LossAccumulationReport,
+    LossAccumulationResult,
+    LossAccumulationRun,
+    accumulated_cross_entropy_step,
+    tune_loss_accumulation,
+)
 from .cuda_graph import CUDAGraphReport, CUDAGraphTrial, cuda_graph_step, tune_cuda_graph
 from .resident import ResidentBatches, ResidentBatchReport, ResidentBatchTrial, resident_batches, tune_resident_batches
 from .image_cache import DecodedImageCache
@@ -78,6 +86,12 @@ __all__ = [
     "ChunkedCETrial",
     "chunked_linear_cross_entropy",
     "tune_chunked_cross_entropy",
+    "LossAccumulationConfig",
+    "LossAccumulationReport",
+    "LossAccumulationResult",
+    "LossAccumulationRun",
+    "accumulated_cross_entropy_step",
+    "tune_loss_accumulation",
     "CUDAGraphReport",
     "CUDAGraphTrial",
     "cuda_graph_step",

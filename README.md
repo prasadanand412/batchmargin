@@ -652,6 +652,51 @@ Pass the recommendation to `chunked_linear_cross_entropy()` in your training loo
 
 The audit uses the same effective batch as timing. It can use a separate larger cap because it needs a full-logit reference. If that reference cannot run, the tuner returns no verified recommendation. By default it allows an absolute loss difference of 0.001 and a 1% global relative L2 difference for gradients and weight updates.
 
+## Tune loss chunk size and gradient accumulation
+
+`tune_loss_accumulation()` compares explicit pairs of microbatch rows and loss chunk tokens at a fixed effective batch size. It picks the highest median throughput among setups that fit the native CUDA allocator cap in every timed trial and match the full-logit reference on loss, gradients, and one optimizer update. The reference runs even if a chunked candidate also fits. If the reference audit needs more space, set `audit_budget_bytes` separately. An unavailable reference audit means there is no verified recommendation.
+
+```python
+from batchmargin import (
+    LossAccumulationConfig,
+    LossAccumulationRun,
+    accumulated_cross_entropy_step,
+    chunked_linear_cross_entropy,
+    tune_loss_accumulation,
+)
+
+# input_ids and labels are aligned CUDA tensors, shaped [64, 256] here.
+def training_run(model, optimizer, input_ids, labels):
+    def loss(rows, chunk_size):
+        features = model.features(input_ids[rows]).bfloat16()
+        return chunked_linear_cross_entropy(
+            features, model.lm_head.weight.bfloat16(), labels[rows],
+            chunk_size=chunk_size, ignore_index=-100,
+        )
+
+    return LossAccumulationRun(model, optimizer, labels, loss, ignore_index=-100)
+
+def make_run():
+    model, optimizer = make_state()  # Fresh CUDA state from the same checkpoint.
+    return training_run(model, optimizer, input_ids, labels)
+
+report = tune_loss_accumulation(
+    make_run,
+    [LossAccumulationConfig(32, 1024), LossAccumulationConfig(64, 1024)],
+    reference=LossAccumulationConfig(16),  # Four microbatches with full-logit loss.
+    tokens=labels.numel(),
+    budget_bytes=3_000 * 2**20,
+)
+print(report.summary())
+
+# Inside a training loop, use the live optimizer and the current effective batch.
+if report.recommended is not None:
+    run = training_run(model, optimizer, input_ids, labels)
+    loss = accumulated_cross_entropy_step(run, report.recommended)
+```
+
+The helper zeros gradients and steps the optimizer once per effective batch. Each microbatch contributes according to its number of valid target tokens, including when the last microbatch is short. The callback must return mean cross-entropy over the nonignored targets in its slice. Throughput counts processed token slots, including padding. Compare with matched inputs, initial weights, optimizer state, and settings in an idle process. The audit covers the tested batch and parameter update. Validate on representative batches before applying a recommendation to variable-length data, stochastic layers, or models with batch-dependent behavior. Keep schedulers, gradient scaling, and distributed training in your own loop.
+
 ## Diagnose training memory and OOMs
 
 ```python
@@ -818,6 +863,18 @@ A 37.8M-parameter Transformer used synthetic token batches, a 32,768-token vocab
 The 512-token choice exceeded the 1% gradient threshold in that audit. The capacity tests confirmed each reported fit across two fresh trials of two updates. The next tested sizes ran out of memory. The largest batch sizes describe allocator fit, with numerical agreement measured at 4,096 tokens.
 
 In the public tuner rerun at 4,096 tokens, standard loss ran out of memory under the 1,800 MiB cap. A separate 3,000 MiB audit captured its full-logit reference. The tuner selected 1,024-token chunks at 80,647 tokens/s and 1,266 MiB peak reserved, with 0.37% gradient error and 0.27% update error. The faster eligible chunk cleared every timed repeat.
+
+### Joint loss chunk and accumulation tuning on the RTX 5060
+
+The development tuner ran a 37.8M-parameter synthetic Transformer on an RTX 5060 Laptop GPU with PyTorch `2.12.0.dev20260408+cu128`, BF16 matmuls, FP32 cross-entropy, and fused AdamW from a shared checkpoint. The effective batch was 16,384 token slots and the native allocator cap was 3,000 MiB. Six rotated repeats used two warmup and four timed updates each.
+
+| Microbatches per update | Loss chunk (tokens) | Median tokens/s | Peak allocated / reserved | Relative gradient / update error |
+|---|---:|---:|---:|---:|
+| 4 × 4,096 | Full logits | **104,096** | 2,345.7 / 2,484 MiB | Reference |
+| 2 × 8,192 | 1,024 | 84,813 | **1,452.6 / 1,540 MiB** | 0.423% / 0.549% |
+| 1 × 16,384 | 1,024 | 84,835 | 1,563.0 / 1,652 MiB | 0.423% / 0.544% |
+
+All three passed the audits. The tuner selected full logits at 4 × 4,096 under this cap. The 2 × 8,192 setup used 38.0% less peak reserved VRAM and ran 18.5% slower. In the preceding matched experiment, the full-logit and 1 × 16,384 chunked setups reached held-out mean token NLL of 10.552146 and 10.551950 after 48 equal updates over three matched seeds on independent synthetic tokens.
 
 ### Paired AdamW tuning on a ViT
 

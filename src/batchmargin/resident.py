@@ -63,6 +63,18 @@ def _memory_cap(budget: int, device: TorchDevice):
         torch.cuda.set_per_process_memory_fraction(previous, device)
 
 
+def _validate_batch_order(order, batch_size, size):
+    import torch
+
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer.")
+    if (not isinstance(order, torch.Tensor) or order.device.type != "cpu" or order.dtype != torch.long
+            or order.ndim != 1 or not order.numel()):
+        raise ValueError("order must be a nonempty one-dimensional CPU torch.long tensor.")
+    if int(order.min()) < 0 or int(order.max()) >= size:
+        raise ValueError("order contains an out-of-range sample index.")
+
+
 class ResidentBatches:
     """Dense, device-resident tensors held by the resident_batches context."""
 
@@ -75,17 +87,9 @@ class ResidentBatches:
 
     def epoch(self, order: Tensor, batch_size: int) -> Iterator[_Batch]:
         """Upload a CPU index order and gather batches, including the short tail."""
-        import torch
-
         if not self._tensors:
             raise RuntimeError("Use resident batches inside the resident_batches context.")
-        if type(batch_size) is not int or batch_size < 1:
-            raise ValueError("batch_size must be a positive integer.")
-        if (not isinstance(order, torch.Tensor) or order.device.type != "cpu" or order.dtype != torch.long
-                or order.ndim != 1 or not order.numel()):
-            raise ValueError("order must be a nonempty one-dimensional CPU torch.long tensor.")
-        if int(order.min()) < 0 or int(order.max()) >= self._size:
-            raise ValueError("order contains an out-of-range sample index.")
+        _validate_batch_order(order, batch_size, self._size)
         return self._gather(order.to(self.device), batch_size)
 
     def _gather(self, order: Tensor, batch_size: int) -> Iterator[_Batch]:

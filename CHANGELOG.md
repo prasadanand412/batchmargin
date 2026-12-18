@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.22.0 · 2026-12-18
+
+### Added
+
+- `cache_frozen_features()` precomputes features and aligned targets for head-only training, with CPU storage by default, optional CUDA storage, and a byte cap on the cached tensors.
+
+### Benchmarks
+
+- Frozen 320 × 320 DENTEX ViT on an RTX 5060 Laptop GPU. Ten epochs took 8.18 seconds online, 2.05 seconds with a pinned CPU feature cache, and 1.85 seconds with a GPU feature cache, including cache construction. Both caches matched the sampled head updates, final head weights, and held-out macro AP.
+
 ## 0.21.0 · 2026-12-17
 
 ### Added

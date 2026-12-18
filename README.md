@@ -742,6 +742,47 @@ if report.recommended is not None:
 
 Supply enough batches for the larger of the timed or held-out update counts. Each training callback must complete one optimizer update, keep gradients available for the audit, and avoid skipped loss-scaling steps. The evaluator uses the same inference settings and held-out split in both arms. The tuner verifies cuDNN backward dispatch and reports per-tensor gradient and weight-update mismatches separately from the held-out gate. To audit a later update, pass `make_audit_run` with the same signature and load a shared later checkpoint and batch. Situations that require matching individual updates should check `report.audit.update_mismatches` before switching.
 
+## Cache frozen backbone features
+
+Use `cache_frozen_features()` when the backbone stays frozen and the head trains on fixed input views. The encoder runs once over the training data. Later epochs gather the stored features and targets in any supplied index order, including a short final batch. CPU storage is the default. Pass `device="cuda:0"` to keep the cache on the GPU.
+
+```python
+import torch
+from batchmargin import cache_frozen_features
+
+device = "cuda:0"
+backbone = backbone.to(device).requires_grad_(False).eval()
+head = head.to(device)
+optimizer = torch.optim.AdamW(head.parameters(), lr=1e-3)
+
+def encode(backbone, images):
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        return backbone(images.to(device))  # Return embeddings for the head.
+
+cache = cache_frozen_features(
+    backbone,
+    fixed_view_loader,  # Yields (images, targets), once per example, in a stable order.
+    encode,
+    num_samples=len(fixed_view_loader.dataset),  # Include short batches.
+    max_bytes=32 * 2**20,
+    # device="cuda:0",  # Optional GPU storage.
+)
+del backbone  # Drop your last reference to release the backbone before training.
+
+for epoch in range(num_epochs):
+    order = torch.randperm(len(cache), generator=torch.Generator().manual_seed(42 + epoch))
+    for features, targets in cache.epoch(order, batch_size=64):
+        optimizer.zero_grad(set_to_none=True)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            loss = loss_fn(head(features.to(device)), targets.to(device))
+        loss.backward()
+        optimizer.step()
+```
+
+`max_bytes` covers the stored feature and target tensors. The cache raises `MemoryError` before allocating them if they exceed the cap. Encoding temporaries, gathered batches, and allocator reservations use additional memory. Read `cache.storage_bytes` for the combined payload. For CPU storage, `pin_memory=True` optionally pins the backing tensors on a CUDA machine. Match the encoder and head precision to your usual training path.
+
+Build a fresh cache when the backbone weights, preprocessing, or chosen views change. To use several fixed augmented views, include each as a distinct cache row and provide the matching target. Recompute online when training needs new augmentations on every visit or when the backbone is trainable.
+
 ## Diagnose training memory and OOMs
 
 ```python
@@ -933,6 +974,20 @@ Four paired trials on the 320 × 320 DENTEX ViT used BF16, fused AdamW, 2 × 32 
 Both paths then completed 80 updates per seed across five matched seeds and were evaluated on the same 138-image holdout. Mean macro AP was 48.405% for default selective and 48.404% for plain cuDNN. The paired 95% interval for the difference was **−0.045 to +0.043 percentage points**, inside the ±1-point margin. The held-out result applies to the tested training recipe and split.
 
 On matched replays at updates 1, 25, and 52, all 152 gradient tensors passed the BF16 audit. At update 52, 130 of 152 weight-update tensors passed, with a worst relative error of 36.7%. Treat the update disagreement as a separate result when choosing a backend.
+
+### Frozen backbone feature caching on the RTX 5060
+
+A prototype compared online frozen ViT features with pinned CPU and GPU feature caches on the RTX 5060 Laptop GPU. All three trained the same head on 552 DENTEX images at 320 × 320 with BF16 autocast, one fixed seeded view per image, and 90 optimizer updates over ten epochs. Each mode ran three rotated trials.
+
+| Mode | Median training imgs/s | Median cache build | Median total time | Estimated break-even |
+|---|---:|---:|---:|---:|
+| Online frozen ViT | 794 | — | 8.18 s | — |
+| Pinned CPU feature cache | 21,914 | 0.65 s | 2.05 s | 0.75 epochs |
+| GPU feature cache | 41,159 | 0.65 s | 1.85 s | 0.72 epochs |
+
+Total time includes setup, cache construction, and head training. Timing excludes shared image preprocessing and held-out evaluation. Whole-run peak reserved VRAM was 628 MiB for each mode. After the build, training peaked at 628 MiB online, 66 MiB with the CPU cache, and 86 MiB with the GPU cache. The stored features occupied 1.62 MiB in either location. Sampled peak host working sets were 2,277 MiB online and about 2,247 MiB for either cache.
+
+Both caches reproduced the online gradients and weight updates exactly at steps 1, 46, and 90. Final head weights matched exactly, and all three scored 51.976% macro AP on the same 138 held-out images.
 
 ### Paired AdamW tuning on a ViT
 

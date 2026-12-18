@@ -25,6 +25,7 @@ from .attention import (
 )
 from .cuda_graph import CUDAGraphReport, CUDAGraphTrial, cuda_graph_step, tune_cuda_graph
 from .resident import ResidentBatches, ResidentBatchReport, ResidentBatchTrial, resident_batches, tune_resident_batches
+from .feature_cache import FrozenFeatureCache, cache_frozen_features
 from .image_cache import DecodedImageCache
 from .adamw import AdamWPairedSpeed, AdamWResult, AdamWTuningReport, tune_adamw
 from .adamw8bit import AdamW8bitQuality, AdamW8bitResult, AdamW8bitReport, tune_adamw8bit
@@ -112,6 +113,8 @@ __all__ = [
     "ResidentBatchTrial",
     "resident_batches",
     "tune_resident_batches",
+    "FrozenFeatureCache",
+    "cache_frozen_features",
     "DecodedImageCache",
     "AdamWResult",
     "AdamWPairedSpeed",

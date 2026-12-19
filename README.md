@@ -783,6 +783,39 @@ for epoch in range(num_epochs):
 
 Build a fresh cache when the backbone weights, preprocessing, or chosen views change. To use several fixed augmented views, include each as a distinct cache row and provide the matching target. Recompute online when training needs new augmentations on every visit or when the backbone is trainable.
 
+## Save training checkpoints in the background
+
+`BackgroundCheckpointWriter` is an opt-in, single-process writer for ordinary `torch.save` checkpoints. At an optimizer boundary, it copies the supplied state to CPU so training can continue while one file is written. A second save waits for the pending write before making a new snapshot. Exiting the context drains the final save and surfaces any write error.
+
+```python
+import torch
+from batchmargin import BackgroundCheckpointWriter
+
+# Create the output directory before training.
+with BackgroundCheckpointWriter(max_bytes=1_152 * 2**20) as writer:
+    for step, batch in enumerate(loader, start=1):
+        train_one_update(model, optimizer, batch)
+        if step % 100 == 0:
+            writer.save({
+                "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "cpu_rng": torch.random.get_rng_state(),
+                "cuda_rng": torch.cuda.get_rng_state(),
+                "step": step,
+            }, "training.pt")
+
+checkpoint = torch.load("training.pt", map_location="cpu", weights_only=True)
+model.load_state_dict(checkpoint["model"])
+optimizer.load_state_dict(checkpoint["optimizer"])
+torch.random.set_rng_state(checkpoint["cpu_rng"])
+torch.cuda.set_rng_state(checkpoint["cuda_rng"])
+# Resume the data order at checkpoint["step"] + 1.
+```
+
+The cap counts the bytes of unique tensor storage in the CPU snapshot. A snapshot that exceeds it raises `MemoryError` before copying tensors. Python objects, serialization workspace, and the OS file cache use additional memory. The writer supports dense CPU and CUDA tensors and containers of basic values. It preserves tensor views and state-dict metadata. Call `save()` from the training stream after the update, and synchronize any other streams that modify saved tensors before submitting.
+
+The writer flushes a temporary file before replacing the destination. A failed write leaves the previous checkpoint in place. Call `flush()` to wait for the current save before reading it. For an exact resume, also include any scheduler, scaler, sampler, or application state your loop uses and resume with the same model settings and data order.
+
 ## Diagnose training memory and OOMs
 
 ```python
@@ -988,6 +1021,21 @@ A prototype compared online frozen ViT features with pinned CPU and GPU feature 
 Total time includes setup, cache construction, and head training. Timing excludes shared image preprocessing and held-out evaluation. Whole-run peak reserved VRAM was 628 MiB for each mode. After the build, training peaked at 628 MiB online, 66 MiB with the CPU cache, and 86 MiB with the GPU cache. The stored features occupied 1.62 MiB in either location. Sampled peak host working sets were 2,277 MiB online and about 2,247 MiB for either cache.
 
 Both caches reproduced the online gradients and weight updates exactly at steps 1, 46, and 90. Final head weights matched exactly, and all three scored 51.976% macro AP on the same 138 held-out images.
+
+### Background checkpoint writes on the RTX 5060
+
+The prototype compared synchronous `torch.save`, a one-pending-write background writer capped at 1,152 MiB of staging tensors, and single-process PyTorch async checkpointing with its default CPU staging. All three used the same 320 × 320 BF16 DENTEX ViT, 2 × 32 images per update, fused AdamW, selective activation checkpointing, and the same F: SSD partition. Each trial saved three roughly 1,001 MiB checkpoints. Timings are medians over three rotated trials per mode and include the final write.
+
+| Save interval | Writer | Blocked per save | Total time | Final write wait | Peak process RAM |
+|---|---|---:|---:|---:|---:|
+| 20 updates | Synchronous | 1.720 s | 19.91 s | ~0 s | 1,873 MiB |
+| 20 updates | Background | 0.303 s | **15.67 s** | 1.225 s | 2,595 MiB |
+| 20 updates | PyTorch async | **0.280 s** | 17.20 s | 1.559 s | 2,421 MiB |
+| 100 updates | Synchronous | 1.354 s | 66.22 s | ~0 s | 2,243 MiB |
+| 100 updates | Background | **0.232 s** | 66.11 s | 1.178 s | 2,695 MiB |
+| 100 updates | PyTorch async | 0.235 s | **65.45 s** | 1.236 s | 2,617 MiB |
+
+All modes peaked at 2,562 MiB allocated and 2,896 MiB reserved VRAM. The background writer won all three rounds with saves every 20 updates. At 100 updates it cut synchronous save stalls by 83%, and PyTorch async had the fastest median total time. One background trial waited 7.76 seconds for its final write. At both intervals, the final checkpoint from each mode restored model, AdamW, and RNG state exactly, and the next update matched uninterrupted training bit for bit.
 
 ### Paired AdamW tuning on a ViT
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.23.0 · 2026-12-18
+
+### Added
+
+- `BackgroundCheckpointWriter` captures a byte-capped CPU snapshot and writes one `torch.save` checkpoint at a time in the background. Completed files replace the destination atomically, and context exit waits for the final write.
+
+### Benchmarks
+
+- On the RTX 5060 Laptop GPU, the background writer reduced median total time from 19.91 to 15.67 seconds when saving the BF16 DENTEX ViT every 20 updates. At 100 updates it cut the synchronous save stall from 1.354 to 0.232 seconds. PyTorch async had the fastest median total time at that interval.
+- The final checkpoint from every mode restored model, fused AdamW, and RNG state exactly at both intervals. The next update matched uninterrupted training bit for bit.
+
 ## 0.22.0 · 2026-12-18
 
 ### Added

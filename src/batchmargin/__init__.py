@@ -29,6 +29,7 @@ from .feature_cache import FrozenFeatureCache, cache_frozen_features
 from .image_cache import DecodedImageCache
 from .adamw import AdamWPairedSpeed, AdamWResult, AdamWTuningReport, tune_adamw
 from .adamw8bit import AdamW8bitQuality, AdamW8bitResult, AdamW8bitReport, tune_adamw8bit
+from .checkpoint_writer import BackgroundCheckpointWriter
 from .checkpointing import CheckpointResult, CheckpointTuningReport, checkpoint_blocks, tune_checkpointing
 from .layout import LayoutResult, LayoutTuningReport, tune_layout
 from .precision import PrecisionQuality, PrecisionResult, PrecisionTrial, PrecisionTuningReport, precision_settings, tune_precision
@@ -124,6 +125,7 @@ __all__ = [
     "AdamW8bitResult",
     "AdamW8bitReport",
     "tune_adamw8bit",
+    "BackgroundCheckpointWriter",
     "CheckpointResult",
     "CheckpointTuningReport",
     "checkpoint_blocks",

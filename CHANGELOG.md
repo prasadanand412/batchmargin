@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.25.0 · 2026-12-20
+
+### Added
+
+- `tune_length_microbatching()` compares dynamic padding with length-grouped exact, 16-token, and 32-token padding for causal training, then selects the fastest fit that passes loss, gradient, and update audits.
+- `length_microbatch_step()` applies a selected padding configuration while preserving the effective batch and supervised-token weighting.
+
+### Benchmarks
+
+- On an RTX 5060 Laptop GPU, length grouping on the 37.8M BF16 Transformer beat ordinary dynamic padding by 8.4% across paired trials at 3,000 MiB (round to 16) and 12.3% at 1,600 MiB (round to 32). All tested modes fit and passed the loss, gradient, and optimizer-update audits.
+
 ## 0.24.0 · 2026-12-20
 
 ### Added

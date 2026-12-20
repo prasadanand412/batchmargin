@@ -706,6 +706,39 @@ The helper zeros gradients and steps the optimizer once per effective batch. Eac
 
 The optional `skip_ignored=True` candidate uses `linear_head(rows)` to get hidden features and the bias-free head weight before vocabulary projection. The feature tensor must have the target slice's shape followed by the hidden dimension. The backbone still sees every token. The loss gathers rows whose targets differ from the run's `ignore_index`, then projects and chunks only those rows. The tuner measures gathering overhead and can keep another candidate when it is faster. Use the same linear head and loss semantics for both callbacks and tune with a representative ignored-target ratio. For direct calls, `chunked_linear_cross_entropy(..., chunk_size=1024, skip_ignored=True)` enables the same path.
 
+## Tune length-aware microbatches
+
+`tune_length_microbatching()` compares ordinary dynamic padding with stable grouping by length and padding rounded to 1, 16, or 32 tokens. It keeps the examples in each optimizer update fixed and weights each microbatch by its supervised-token count. The tuner recommends the highest median real-token throughput among configurations that fit the native CUDA allocator cap in every trial and pass loss, gradient, and weight-update audits against dynamic padding.
+
+Use it with a causal model and right-padded data. Supply CPU `torch.long` inputs, already aligned next-token targets, and the real lengths, including prompt context. Targets after each length must use the ignore index. The callback returns the mean loss over supervised targets. CPU batch planning is outside the timed window. Transfers, forward, backward, and optimizer updates are included.
+
+```python
+from batchmargin import CausalTokenBatch, length_microbatch_step, tune_length_microbatching
+
+# Each entry describes one optimizer update, with CPU tensors.
+batches = [CausalTokenBatch(ids, labels, lengths) for ids, labels, lengths in calibration_batches]
+
+report = tune_length_microbatching(
+    make_state,  # Fresh matched CUDA model and optimizer.
+    batches,
+    loss,  # loss(model, device_input_ids, device_targets) -> scalar mean loss.
+    microbatch_size=16,
+    budget_bytes=1_600 * 2**20,
+    audit_batches=batches[-3:],
+    audit_budget_bytes=3_000 * 2**20,
+)
+print(report.summary())
+
+if report.recommended is not None:
+    for ids, labels, lengths in training_batches:
+        loss_value = length_microbatch_step(
+            model, optimizer, CausalTokenBatch(ids, labels, lengths), loss,
+            config=report.recommended, microbatch_size=16,
+        )
+```
+
+Match the loss callback's ignore index to the tuner and the training helper. If rounding requires more columns than the supplied input width, the helper adds right padding, using `pad_token_id` for inputs and the ignore index for labels. The first timed batch is audited by default. Include representative length distributions and tails in `audit_batches`. The training helper applies the plan to each new batch. Retest if the workload changes materially.
+
 ## Tune the attention backend
 
 `tune_attention_backend()` compares your current PyTorch attention path with forced cuDNN scaled dot-product attention. The factory can use different checkpoint policies for the two modes, such as default attention with selective checkpointing and cuDNN without checkpointing. Match the starting checkpoint, optimizer, effective batch, precision, and batch order within each seed.
@@ -1016,6 +1049,20 @@ Six rotated trials per mask level used the 37.8M synthetic Transformer, BF16 mat
 | 90% | 113,232 | 93,431 | 333,347 | 2,486 / 1,748 / 1,520 |
 
 Peak allocated VRAM was 2,347 MiB for full logits and 1,564 MiB for regular chunking. Skip-ignored allocation was 1,565, 1,549, 1,541, and 1,433 MiB respectively. All trials fit. Both chunked paths passed the loss, gradient, and update audits against full logits. The maximum loss difference was 0.00000191, and the worst global relative gradient and weight-update errors were 0.423% and 0.544%. Skip-ignored won all six paired comparisons against regular chunking at each nonzero mask level.
+
+### Length-aware microbatches on the RTX 5060
+
+Both prototype sweeps used the same 37.8M BF16 Transformer, synthetic right-padded sequences, skip-ignored chunked loss, and 64 examples per update in four microbatches. Five rotated trials per cap used the same examples and supervised targets. Throughput here measures training with batches already on the GPU.
+
+| Padding strategy | Real tokens/s at 3,000 MiB | Peak allocated / reserved MiB | Real tokens/s at 1,600 MiB | Peak allocated / reserved MiB | Padding waste |
+|---|---:|---:|---:|---:|---:|
+| Fixed at 256 | 92,322 | 1,139 / 1,836 | 94,754 | 1,139 / 1,580 | 53.7% |
+| Ordinary dynamic | 95,857 | 1,139 / 1,816 | 97,921 | 1,139 / 1,560 | 49.0% |
+| Grouped, exact | 103,498 | 1,241 / 1,524 | 104,712 | 1,242 / 1,524 | 18.2% |
+| Grouped, round to 16 | 105,042 | 1,243 / 1,626 | 104,924 | 1,244 / 1,544 | 22.0% |
+| Grouped, round to 32 | 101,901 | 1,242 / 1,544 | 107,514 | 1,242 / 1,544 | 26.0% |
+
+All modes fit and passed three loss, gradient, and update audits per sweep. The tight-cap run used a separate 3,000 MiB diagnostic cap. The largest differences against fixed padding were about 0.000001 in loss, 0.30% in gradients, and 0.35% in weight updates. The fastest grouped mode beat ordinary dynamic padding by a median of 8.4% across pairs at 3,000 MiB and 12.3% at 1,600 MiB.
 
 ### Attention backend tuning on the RTX 5060
 

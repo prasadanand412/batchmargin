@@ -19,6 +19,10 @@ from .loss_accumulation import (
     accumulated_cross_entropy_step,
     tune_loss_accumulation,
 )
+from .length_microbatching import (
+    CausalTokenBatch, LengthMicrobatchConfig, LengthMicrobatchReport, LengthMicrobatchResult,
+    length_microbatch_step, tune_length_microbatching,
+)
 from .attention import (
     AttentionBackendAudit, AttentionBackendQuality, AttentionBackendReport,
     AttentionBackendRun, AttentionBackendTrial, attention_backend, tune_attention_backend,
@@ -98,6 +102,12 @@ __all__ = [
     "LossAccumulationRun",
     "accumulated_cross_entropy_step",
     "tune_loss_accumulation",
+    "CausalTokenBatch",
+    "LengthMicrobatchConfig",
+    "LengthMicrobatchReport",
+    "LengthMicrobatchResult",
+    "length_microbatch_step",
+    "tune_length_microbatching",
     "AttentionBackendAudit",
     "AttentionBackendQuality",
     "AttentionBackendReport",

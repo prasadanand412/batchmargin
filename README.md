@@ -667,14 +667,17 @@ from batchmargin import (
 
 # input_ids and labels are aligned CUDA tensors, shaped [64, 256] here.
 def training_run(model, optimizer, input_ids, labels):
-    def loss(rows, chunk_size):
+    def linear_head(rows):
         features = model.features(input_ids[rows]).bfloat16()
+        return features, model.lm_head.weight.bfloat16()
+
+    def loss(rows, chunk_size):
+        features, weight = linear_head(rows)
         return chunked_linear_cross_entropy(
-            features, model.lm_head.weight.bfloat16(), labels[rows],
-            chunk_size=chunk_size, ignore_index=-100,
+            features, weight, labels[rows], chunk_size=chunk_size, ignore_index=-100,
         )
 
-    return LossAccumulationRun(model, optimizer, labels, loss, ignore_index=-100)
+    return LossAccumulationRun(model, optimizer, labels, loss, linear_head=linear_head)
 
 def make_run():
     model, optimizer = make_state()  # Fresh CUDA state from the same checkpoint.
@@ -682,7 +685,11 @@ def make_run():
 
 report = tune_loss_accumulation(
     make_run,
-    [LossAccumulationConfig(32, 1024), LossAccumulationConfig(64, 1024)],
+    [
+        LossAccumulationConfig(32, 1024),
+        LossAccumulationConfig(64, 1024),
+        LossAccumulationConfig(64, 1024, skip_ignored=True),
+    ],
     reference=LossAccumulationConfig(16),  # Four microbatches with full-logit loss.
     tokens=labels.numel(),
     budget_bytes=3_000 * 2**20,
@@ -696,6 +703,8 @@ if report.recommended is not None:
 ```
 
 The helper zeros gradients and steps the optimizer once per effective batch. Each microbatch contributes according to its number of valid target tokens, including when the last microbatch is short. The callback must return mean cross-entropy over the nonignored targets in its slice. Throughput counts processed token slots, including padding. Compare with matched inputs, initial weights, optimizer state, and settings in an idle process. The audit covers the tested batch and parameter update. Validate on representative batches before applying a recommendation to variable-length data, stochastic layers, or models with batch-dependent behavior. Keep schedulers, gradient scaling, and distributed training in your own loop.
+
+The optional `skip_ignored=True` candidate uses `linear_head(rows)` to get hidden features and the bias-free head weight before vocabulary projection. The feature tensor must have the target slice's shape followed by the hidden dimension. The backbone still sees every token. The loss gathers rows whose targets differ from the run's `ignore_index`, then projects and chunks only those rows. The tuner measures gathering overhead and can keep another candidate when it is faster. Use the same linear head and loss semantics for both callbacks and tune with a representative ignored-target ratio. For direct calls, `chunked_linear_cross_entropy(..., chunk_size=1024, skip_ignored=True)` enables the same path.
 
 ## Tune the attention backend
 
@@ -994,6 +1003,19 @@ The development tuner ran a 37.8M-parameter synthetic Transformer on an RTX 5060
 | 1 × 16,384 | 1,024 | 84,835 | 1,563.0 / 1,652 MiB | 0.423% / 0.544% |
 
 All three passed the audits. The tuner selected full logits at 4 × 4,096 under this cap. The 2 × 8,192 setup used 38.0% less peak reserved VRAM and ran 18.5% slower. In the preceding matched experiment, the full-logit and 1 × 16,384 chunked setups reached held-out mean token NLL of 10.552146 and 10.551950 after 48 equal updates over three matched seeds on independent synthetic tokens.
+
+### Skipping ignored targets on the RTX 5060
+
+Six rotated trials per mask level used the 37.8M synthetic Transformer, BF16 matmuls, fused AdamW, 16,384 token slots per update, and a 3,000 MiB native allocator cap. Full logits used four 4,096-slot microbatches. Both chunked modes used one microbatch and 1,024-token chunks. Timing includes gathering the supervised rows.
+
+| Ignored targets | Full-logit slots/s | Current chunked slots/s | Skip-ignored slots/s | Peak reserved MiB, full / chunked / skip |
+|---:|---:|---:|---:|---:|
+| 0% | 113,065 | 93,020 | 92,022 | 2,486 / 1,748 / 1,652 |
+| 50% | 113,181 | 92,960 | 155,636 | 2,486 / 1,748 / 1,652 |
+| 75% | 113,323 | 92,774 | 232,815 | 2,486 / 1,748 / 1,620 |
+| 90% | 113,232 | 93,431 | 333,347 | 2,486 / 1,748 / 1,520 |
+
+Peak allocated VRAM was 2,347 MiB for full logits and 1,564 MiB for regular chunking. Skip-ignored allocation was 1,565, 1,549, 1,541, and 1,433 MiB respectively. All trials fit. Both chunked paths passed the loss, gradient, and update audits against full logits. The maximum loss difference was 0.00000191, and the worst global relative gradient and weight-update errors were 0.423% and 0.544%. Skip-ignored won all six paired comparisons against regular chunking at each nonzero mask level.
 
 ### Attention backend tuning on the RTX 5060
 

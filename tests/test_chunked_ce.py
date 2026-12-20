@@ -20,6 +20,16 @@ class ChunkedCrossEntropyTests(unittest.TestCase):
         torch.testing.assert_close(actual_grads, expected_grads)
         self.assertEqual(torch.count_nonzero(actual_grads[0][targets == -100]).item(), 0)
 
+    def test_skip_ignored_custom_index_and_empty_projection(self):
+        x = torch.randn(5, 3, requires_grad=True)
+        w = torch.randn(4, 3, requires_grad=True)
+        for y in (torch.tensor([0, -7, 3, -7, 1]), torch.full((5,), -7)):
+            expected = chunked_linear_cross_entropy(x, w, y, ignore_index=-7)
+            actual = chunked_linear_cross_entropy(x, w, y, chunk_size=2, ignore_index=-7, skip_ignored=True)
+            torch.testing.assert_close(actual, expected, equal_nan=True)
+            torch.testing.assert_close(torch.autograd.grad(actual, (x, w)),
+                                       torch.autograd.grad(expected, (x, w)))
+
     @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_allocator_backend() == "native",
                          "Native CUDA allocator required")
     def test_retains_standard_when_it_fits_and_chooses_fastest_passing_chunk_after_oom(self):

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.24.0 · 2026-12-20
+
+### Added
+
+- `LossAccumulationConfig(skip_ignored=True)` adds an opt-in candidate that skips vocabulary projection for ignored targets. The joint tuner still selects the fastest configuration that fits the VRAM cap and passes the loss, gradient, and update checks.
+
+### Benchmarks
+
+- On the RTX 5060 Laptop GPU, skipping ignored targets reached 155,636, 232,815, and 333,347 token slots/s at 50%, 75%, and 90% masking on the 37.8M Transformer. All modes fit the 3,000 MiB cap and passed the loss, gradient, and optimizer-update audits. Full logits remained fastest at 0% masking.
+
 ## 0.23.0 · 2026-12-18
 
 ### Added

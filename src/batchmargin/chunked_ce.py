@@ -68,13 +68,15 @@ def chunked_linear_cross_entropy(
     *,
     chunk_size: int | None = None,
     ignore_index: int = -100,
+    skip_ignored: bool = False,
 ) -> Tensor:
     """Mean FP32 cross-entropy from a bias-free BF16 or FP32 linear head.
 
     Pass a positive chunk size for first-order gradient recomputation, or
     None for the full-logit reference. Inputs and weight must share a dtype.
     Targets are class indices aligned with the leading input dimensions.
-    Ignored targets are excluded from the mean. The chunked path accumulates
+    Ignored targets are excluded from the mean. With skip_ignored, their
+    rows are removed before the chunked projection. The chunked path accumulates
     weight gradients in FP32 before casting back to the supplied weight dtype.
     """
     import torch
@@ -82,6 +84,8 @@ def chunked_linear_cross_entropy(
 
     if chunk_size is not None and (type(chunk_size) is not int or chunk_size < 1):
         raise ValueError("chunk_size must be a positive integer or None.")
+    if type(skip_ignored) is not bool or (skip_ignored and chunk_size is None):
+        raise ValueError("skip_ignored must be a boolean and requires a chunk size when enabled.")
     if (inputs.ndim < 2 or weight.ndim != 2 or inputs.shape[-1] != weight.shape[1]
             or targets.shape != inputs.shape[:-1] or not targets.numel() or not weight.shape[0]):
         raise ValueError("Expected nonempty inputs [..., hidden], weight [classes, hidden], and aligned targets.")
@@ -93,6 +97,9 @@ def chunked_linear_cross_entropy(
     if chunk_size is None:
         with torch.autocast(inputs.device.type, enabled=False):
             return F.cross_entropy(F.linear(flat, weight).float(), labels, ignore_index=ignore_index)
+    if skip_ignored:
+        keep = labels.ne(ignore_index).nonzero(as_tuple=True)[0]
+        flat, labels = flat.index_select(0, keep), labels.index_select(0, keep)
     return _chunked_loss_function().apply(flat, weight, labels, chunk_size, ignore_index)
 
 

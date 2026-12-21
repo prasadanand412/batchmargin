@@ -5,7 +5,14 @@ from dataclasses import dataclass, field
 from math import isfinite
 from typing import TYPE_CHECKING
 
-from .chunked_ce import ChunkedCEResult, _capture_update, _compare_updates, _time_updates, chunked_linear_cross_entropy
+from .chunked_ce import (
+    ChunkedCEResult,
+    _capture_update,
+    _compare_updates,
+    _precomputed_chunked_cross_entropy,
+    _time_updates,
+    chunked_linear_cross_entropy,
+)
 from .resident import _target
 
 if TYPE_CHECKING:
@@ -21,6 +28,7 @@ class LossAccumulationConfig:
     microbatch_size: int
     chunk_size: int | None = None
     skip_ignored: bool = field(default=False, kw_only=True)
+    precompute_gradients: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if type(self.microbatch_size) is not int or self.microbatch_size < 1:
@@ -29,14 +37,16 @@ class LossAccumulationConfig:
             raise ValueError("chunk_size must be a positive integer or None.")
         if type(self.skip_ignored) is not bool or (self.skip_ignored and self.chunk_size is None):
             raise ValueError("skip_ignored must be a boolean and requires a chunk size when enabled.")
+        if type(self.precompute_gradients) is not bool or (self.precompute_gradients and self.chunk_size is None):
+            raise ValueError("precompute_gradients must be a boolean and requires a chunk size when enabled.")
 
 
 @dataclass(frozen=True)
 class LossAccumulationRun:
     """Training state and a mean valid-token loss for a slice of the batch.
 
-    For skip-ignored candidates, supply linear_head returning the features
-    and the bias-free head weight for that slice, before vocabulary projection.
+    For skip-ignored and precomputed-gradient candidates, supply linear_head
+    returning features and the bias-free head weight before vocabulary projection.
     """
 
     model: Module
@@ -68,24 +78,31 @@ def _prepare_step(run: LossAccumulationRun, config: LossAccumulationConfig) -> C
         if count:
             parts.append((slice(start, stop), count / valid))
 
-    loss = run.loss
-    if config.skip_ignored:
+    if config.skip_ignored or config.precompute_gradients:
         linear_head = run.linear_head
         if linear_head is None:
-            raise ValueError("skip_ignored candidates require LossAccumulationRun.linear_head.")
+            raise ValueError("skip_ignored and precompute_gradients candidates require LossAccumulationRun.linear_head.")
 
-        def loss(rows_slice, chunk_size):
+        def weighted_loss(rows_slice, portion):
             features, weight = linear_head(rows_slice)
+            if config.precompute_gradients:
+                return _precomputed_chunked_cross_entropy(
+                    features, weight, targets[rows_slice], chunk_size=config.chunk_size,
+                    ignore_index=run.ignore_index, skip_ignored=config.skip_ignored, loss_weight=portion,
+                )
             return chunked_linear_cross_entropy(
-                features, weight, targets[rows_slice], chunk_size=chunk_size,
+                features, weight, targets[rows_slice], chunk_size=config.chunk_size,
                 ignore_index=run.ignore_index, skip_ignored=True,
-            )
+            ) * portion
+    else:
+        def weighted_loss(rows_slice, portion):
+            return run.loss(rows_slice, config.chunk_size) * portion
 
     def step() -> Tensor:
         run.optimizer.zero_grad(set_to_none=True)
         total = None
-        for rows_slice, weight in parts:
-            scaled = loss(rows_slice, config.chunk_size) * weight
+        for rows_slice, portion in parts:
+            scaled = weighted_loss(rows_slice, portion)
             scaled.backward()
             detached = scaled.detach()
             total = detached if total is None else total + detached
@@ -104,10 +121,14 @@ def accumulated_cross_entropy_step(run: LossAccumulationRun, config: LossAccumul
 class LossAccumulationResult(ChunkedCEResult):
     microbatch_size: int = field(kw_only=True)
     skip_ignored: bool = field(default=False, kw_only=True)
+    precompute_gradients: bool = field(default=False, kw_only=True)
 
     @property
     def config(self) -> LossAccumulationConfig:
-        return LossAccumulationConfig(self.microbatch_size, self.chunk_size, skip_ignored=self.skip_ignored)
+        return LossAccumulationConfig(
+            self.microbatch_size, self.chunk_size,
+            skip_ignored=self.skip_ignored, precompute_gradients=self.precompute_gradients,
+        )
 
 
 @dataclass(frozen=True)
@@ -137,6 +158,8 @@ class LossAccumulationReport:
             chunk = str(config.chunk_size or "full")
             if config.skip_ignored:
                 chunk += " (skip ignored)"
+            if config.precompute_gradients:
+                chunk += " (precomputed gradients)"
             lines.append(f"{config.microbatch_size} / {chunk} | {speed} | {allocated:.1f} / {reserved:.1f} | {audit}")
         lines.append(f"Recommended: {self.recommended}" if self.recommended else
                      self.issue or "No configuration fit the cap and passed the audit.")
@@ -167,8 +190,9 @@ def tune_loss_accumulation(
     with candidates. The optional audit cap can accommodate a reference that
     exceeds the timing cap. Only all-trial fits with a passing same-batch
     loss, gradient, and optimizer-update audit can be recommended.
-    Skip-ignored candidates use the run's linear_head callback with matching
-    targets. Supply a fixed batch with a representative ignored-target ratio.
+    Skip-ignored and precomputed-gradient candidates use the run's linear_head
+    callback with matching targets. Supply a fixed batch with a representative
+    ignored-target ratio.
     """
     import torch
 
@@ -234,7 +258,8 @@ def tune_loss_accumulation(
 
     results = tuple(
         LossAccumulationResult(config.chunk_size, tuple(trials[config]), audits.get(config),
-                               microbatch_size=config.microbatch_size, skip_ignored=config.skip_ignored)
+                               microbatch_size=config.microbatch_size, skip_ignored=config.skip_ignored,
+                               precompute_gradients=config.precompute_gradients)
         for config in configs
     )
     eligible = (row for row in results if row.fits and row.audit is not None and row.audit.passed)

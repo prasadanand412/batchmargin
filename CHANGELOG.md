@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.26.0 · 2026-12-21
+
+### Added
+
+- `LossAccumulationConfig(precompute_gradients=True)` reuses chunk logits to compute first-order gradients during the forward pass. It requires a chunk size and a bias-free `linear_head` callback, and can be combined with `skip_ignored=True`. Recommendations still require all timing trials to fit the VRAM cap and pass loss, gradient, and optimizer-update checks against full logits.
+
+### Benchmarks
+
+- On the RTX 5060 Laptop GPU, precomputation improved median paired throughput versus chunked recomputation by 18.1% at 0% ignored targets and 7.9% at 75% on a 37.8M BF16 Transformer. Full logits remained fastest at 0% under the 3,000 MiB cap. At 75%, the joint tuner selected precomputation with skip-ignored chunking and passed all numerical checks.
+
 ## 0.25.0 · 2026-12-20
 
 ### Added

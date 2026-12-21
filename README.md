@@ -689,6 +689,8 @@ report = tune_loss_accumulation(
         LossAccumulationConfig(32, 1024),
         LossAccumulationConfig(64, 1024),
         LossAccumulationConfig(64, 1024, skip_ignored=True),
+        LossAccumulationConfig(64, 1024, precompute_gradients=True),
+        LossAccumulationConfig(64, 1024, skip_ignored=True, precompute_gradients=True),
     ],
     reference=LossAccumulationConfig(16),  # Four microbatches with full-logit loss.
     tokens=labels.numel(),
@@ -705,6 +707,22 @@ if report.recommended is not None:
 The helper zeros gradients and steps the optimizer once per effective batch. Each microbatch contributes according to its number of valid target tokens, including when the last microbatch is short. The callback must return mean cross-entropy over the nonignored targets in its slice. Throughput counts processed token slots, including padding. Compare with matched inputs, initial weights, optimizer state, and settings in an idle process. The audit covers the tested batch and parameter update. Validate on representative batches before applying a recommendation to variable-length data, stochastic layers, or models with batch-dependent behavior. Keep schedulers, gradient scaling, and distributed training in your own loop.
 
 The optional `skip_ignored=True` candidate uses `linear_head(rows)` to get hidden features and the bias-free head weight before vocabulary projection. The feature tensor must have the target slice's shape followed by the hidden dimension. The backbone still sees every token. The loss gathers rows whose targets differ from the run's `ignore_index`, then projects and chunks only those rows. The tuner measures gathering overhead and can keep another candidate when it is faster. Use the same linear head and loss semantics for both callbacks and tune with a representative ignored-target ratio. For direct calls, `chunked_linear_cross_entropy(..., chunk_size=1024, skip_ignored=True)` enables the same path.
+
+`precompute_gradients=True` requires a chunk size and the same `linear_head` callback. It uses each chunk's vocabulary scores for both loss and first-order gradients before releasing the scores. The gradients are saved until backward, which avoids recomputing the scores. The microbatch's valid-token weight is applied before gradients are cast back to BF16. The flag works with or without `skip_ignored=True`. Pass the selected config to `accumulated_cross_entropy_step()` to use the same path in training.
+
+In the RTX 5060 Laptop GPU prototype benchmark, a 37.8M Transformer used BF16, fused AdamW, 16,384 token slots per update, and a 3,000 MiB cap. Chunked runs used 1,024-token chunks. At 75% ignored targets both chunked paths removed ignored targets before vocabulary projection.
+
+| Ignored targets | Loss path | Median token slots/s | Peak allocated / reserved MiB |
+| --- | --- | ---: | ---: |
+| 0% | Full logits | 113,501 | 2,355 / 2,486 |
+| 0% | Chunked, recompute | 91,935 | 1,564 / 1,748 |
+| 0% | Chunked, precompute | 108,989 | 1,372 / 1,444 |
+| 75% | Skip ignored, recompute | 235,023 | 1,540 / 1,620 |
+| 75% | Skip ignored, precompute | 253,668 | 1,348 / 1,428 |
+
+Precomputation improved median paired throughput by 18.1% and 7.9% versus the corresponding chunked recomputation paths. Full logits was still fastest at 0% ignored under this cap. At audited updates 1 and 4, loss, gradients, and AdamW weight updates passed the default tolerances against the matched chunked paths. The precomputed path at 0% also passed against full logits.
+
+The joint tuner was also verified on the same GPU and model with a fixed calibration batch for each mask ratio. It kept full logits at 0% ignored and selected precomputed gradients with skip-ignored chunking at 75% ignored. At 75%, that selection measured 258,563 token slots/s at 1,363 MiB allocated and 1,460 MiB reserved, and passed all three numerical checks against full logits.
 
 ## Tune length-aware microbatches
 

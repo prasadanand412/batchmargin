@@ -46,6 +46,49 @@ class LossAccumulationTests(unittest.TestCase):
         torch.testing.assert_close(skipped.model.weight.grad, expected.model.weight.grad)
         torch.testing.assert_close(skipped.model.weight, expected.model.weight)
 
+    def test_precompute_weights_uneven_microbatches_before_bf16_rounding(self):
+        x = torch.linspace(-1, 1, 30).reshape(5, 2, 3)
+        y = torch.tensor([[0, -7], [1, 3], [-7, -7], [-7, -7], [2, 1]])
+        model = torch.nn.Sequential(torch.nn.Linear(3, 3), torch.nn.Linear(3, 4, bias=False))
+
+        def make_run():
+            current = torch.nn.Sequential(torch.nn.Linear(3, 3), torch.nn.Linear(3, 4, bias=False))
+            current.load_state_dict(model.state_dict())
+            optimizer = torch.optim.AdamW(current.parameters(), lr=.001)
+
+            def linear_head(rows):
+                return current[0](x[rows]).bfloat16(), current[1].weight.bfloat16()
+
+            def loss(rows, chunk):
+                features, weight = linear_head(rows)
+                return chunked_linear_cross_entropy(features, weight, y[rows], chunk_size=chunk, ignore_index=-7)
+
+            return LossAccumulationRun(current, optimizer, y, loss, -7, linear_head=linear_head)
+
+        for skip in (False, True):
+            with self.subTest(skip_ignored=skip):
+                reference, candidate = make_run(), make_run()
+                recompute = LossAccumulationConfig(2, 3, skip_ignored=skip)
+                precompute = LossAccumulationConfig(2, 3, skip_ignored=skip, precompute_gradients=True)
+                for _ in range(2):
+                    expected = accumulated_cross_entropy_step(reference, recompute)
+                    actual = accumulated_cross_entropy_step(candidate, precompute)
+                    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                    for param, ref in zip(candidate.model.parameters(), reference.model.parameters(), strict=True):
+                        torch.testing.assert_close(param.grad, ref.grad, atol=0, rtol=0)
+                        torch.testing.assert_close(param, ref, atol=0, rtol=0)
+                        torch.testing.assert_close(candidate.optimizer.state[param], reference.optimizer.state[ref],
+                                                   atol=0, rtol=0)
+
+    def test_precompute_requires_chunk_size_and_linear_head(self):
+        with self.assertRaisesRegex(ValueError, "requires a chunk size"):
+            LossAccumulationConfig(2, precompute_gradients=True)
+        model = torch.nn.Linear(3, 4, bias=False)
+        optimizer = torch.optim.SGD(model.parameters(), lr=.1)
+        run = LossAccumulationRun(model, optimizer, torch.zeros(2, dtype=torch.long), lambda rows, chunk: None)
+        with self.assertRaisesRegex(ValueError, "require LossAccumulationRun.linear_head"):
+            accumulated_cross_entropy_step(run, LossAccumulationConfig(2, 2, precompute_gradients=True))
+
     @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_allocator_backend() == "native",
                          "Native CUDA allocator required")
     def test_selects_fastest_fit_with_matching_gradients_and_updates(self):
@@ -65,30 +108,55 @@ class LossAccumulationTests(unittest.TestCase):
                 value = chunked_linear_cross_entropy(x[rows], model.weight, y[rows], chunk_size=chunk)
                 if chunk == 3:
                     return value + value - value.detach()
+                if chunk == 5:
+                    return value + 1
                 return value
 
+            def linear_head(rows):
+                size = rows.stop - rows.start
+                if size == 7:
+                    torch.empty(384 * 2**20, dtype=torch.uint8, device="cuda")
+                if size in (5, 6):
+                    time.sleep(.035)
+                weight = model.weight
+                if size == 5:
+                    weight = weight + (weight - weight.detach())
+                return x[rows], weight
+
             return LossAccumulationRun(
-                model, optimizer, y, loss, linear_head=lambda rows: (x[rows], model.weight),
+                model, optimizer, y, loss, linear_head=linear_head,
             )
 
         reference = LossAccumulationConfig(4)
-        configs = tuple(LossAccumulationConfig(6, chunk) for chunk in (2, 3, 4, 6))
+        configs = tuple(LossAccumulationConfig(6, chunk) for chunk in (2, 3, 4, 5, 6))
         configs += (LossAccumulationConfig(6, 4, skip_ignored=True),)
+        configs += tuple(
+            LossAccumulationConfig(rows, 4, skip_ignored=True, precompute_gradients=True) for rows in (5, 7, 12)
+        )
         budget = 256 * 2**20
         before = torch.cuda.get_per_process_memory_fraction()
         report = tune_loss_accumulation(
             make_run, configs, reference=reference, tokens=12, budget_bytes=budget,
             repeats=2, warmup_steps=1, measured_steps=2,
         )
-        baseline, slow, wrong, regular, over, fast = report.results
+        baseline, slow, wrong, regular, wrong_loss, over, skipped, wrong_precomputed, over_precomputed, fast = report.results
         self.assertEqual(report.recommended, fast.config, report.summary())
-        for row in (baseline, slow, regular, fast):
+        self.assertTrue(fast.config.precompute_gradients)
+        for row in (baseline, slow, regular, skipped, fast):
             self.assertTrue(row.fits and row.audit.passed)
-        self.assertLess(wrong.audit.loss_error, .001)
-        self.assertGreater(wrong.audit.relative_gradient_error, .01)
-        self.assertGreater(wrong.audit.relative_update_error, .01)
-        self.assertFalse(wrong.audit.passed)
+        for row in (wrong, wrong_precomputed):
+            self.assertLess(row.audit.loss_error, .001)
+            self.assertGreater(row.audit.relative_gradient_error, .01)
+            self.assertGreater(row.audit.relative_update_error, .01)
+            self.assertFalse(row.audit.passed)
+        self.assertTrue(wrong_loss.fits)
+        self.assertGreater(wrong_loss.audit.loss_error, .001)
+        self.assertLess(wrong_loss.audit.relative_gradient_error, .01)
+        self.assertLess(wrong_loss.audit.relative_update_error, .01)
+        self.assertFalse(wrong_loss.audit.passed)
         self.assertIn("skip ignored", report.summary())
-        self.assertFalse(over.fits)
-        self.assertIsNone(over.audit)
+        self.assertIn("precomputed gradients", report.summary())
+        for row in (over, over_precomputed):
+            self.assertFalse(row.fits)
+            self.assertIsNone(row.audit)
         self.assertEqual(torch.cuda.get_per_process_memory_fraction(), before)

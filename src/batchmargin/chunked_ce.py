@@ -22,43 +22,96 @@ def _chunked_loss_function():
     import torch
     from torch.nn import functional as F
 
+    def accumulate_gradient(dx, dw, start, rows, w, labels, derivative, ignore_index, factor):
+        valid = labels.ne(ignore_index)
+        keys = labels.masked_fill(~valid, 0)[:, None]
+        derivative.scatter_add_(1, keys, -valid[:, None].float())
+        derivative.mul_(factor * valid[:, None])
+        product = derivative.to(rows.dtype)
+        if dx is not None:
+            dx[start:start + len(rows)].copy_(product @ w)
+        if dw is not None:
+            dw.add_(product.T @ rows)
+
     class ChunkedLoss(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, x, w, y, chunk_size, ignore_index):
-            ctx.chunk_size, ctx.ignore_index = chunk_size, ignore_index
+        def forward(ctx, x, w, y, chunk_size, ignore_index, precompute_weight):
             count = y.ne(ignore_index).sum()
-            ctx.save_for_backward(x, w, y, count)
             loss = torch.zeros((), device=x.device, dtype=torch.float32)
+            ctx.precompute = precompute_weight is not None
+            if ctx.precompute:
+                dx = torch.empty_like(x) if ctx.needs_input_grad[0] else None
+                dw = torch.zeros_like(w, dtype=torch.float32) if ctx.needs_input_grad[1] else None
+                # Apply the valid-token microbatch weight before rounding to BF16.
+                factor = loss.new_tensor(precompute_weight) / count.clamp_min(1)
+            else:
+                ctx.chunk_size, ctx.ignore_index = chunk_size, ignore_index
+                ctx.save_for_backward(x, w, y, count)
             with torch.autocast(x.device.type, enabled=False):
-                for rows, labels in zip(x.split(chunk_size), y.split(chunk_size), strict=True):
+                for start in range(0, len(x), chunk_size):
+                    rows, labels = x[start:start + chunk_size], y[start:start + chunk_size]
                     logits = F.linear(rows, w).float()
                     loss.add_(F.cross_entropy(logits, labels, reduction="sum", ignore_index=ignore_index))
-            return loss / count
+                    if ctx.precompute:
+                        derivative = logits.softmax(-1)
+                        del logits
+                        accumulate_gradient(dx, dw, start, rows, w, labels, derivative, ignore_index, factor)
+                        del derivative
+            loss = loss / count
+            if ctx.precompute:
+                ctx.save_for_backward(dx, dw.to(w.dtype) if dw is not None else None)
+                loss = loss * precompute_weight
+            return loss
 
         @staticmethod
         @torch.autograd.function.once_differentiable
         def backward(ctx, scale):
+            if ctx.precompute:
+                dx, dw = ctx.saved_tensors
+                return (
+                    dx * scale if dx is not None else None,
+                    dw * scale if dw is not None else None,
+                    None, None, None, None,
+                )
             x, w, y, count = ctx.saved_tensors
             chunk_size, ignore_index = ctx.chunk_size, ctx.ignore_index
             dx = torch.empty_like(x) if ctx.needs_input_grad[0] else None
             dw = torch.zeros_like(w, dtype=torch.float32) if ctx.needs_input_grad[1] else None
-            denominator = count.clamp_min(1)
+            factor = scale / count.clamp_min(1)
             with torch.autocast(x.device.type, enabled=False):
                 for start in range(0, len(x), chunk_size):
-                    rows, labels = x[start:start+chunk_size], y[start:start+chunk_size]
-                    valid = labels.ne(ignore_index)
+                    rows, labels = x[start:start + chunk_size], y[start:start + chunk_size]
                     derivative = F.linear(rows, w).float().softmax(-1)
-                    keys = labels.masked_fill(~valid, 0)[:, None]
-                    derivative.scatter_add_(1, keys, -valid[:, None].float())
-                    derivative.mul_((scale / denominator) * valid[:, None])
-                    product = derivative.to(x.dtype)
-                    if dx is not None:
-                        dx[start:start+chunk_size].copy_(product @ w)
-                    if dw is not None:
-                        dw.add_(product.T @ rows)
-            return dx, dw.to(w.dtype) if dw is not None else None, None, None, None
+                    accumulate_gradient(dx, dw, start, rows, w, labels, derivative, ignore_index, factor)
+            return dx, dw.to(w.dtype) if dw is not None else None, None, None, None, None
 
     return ChunkedLoss
+
+
+def _flatten_loss_inputs(
+    inputs: Tensor, weight: Tensor, targets: Tensor, ignore_index: int, skip_ignored: bool,
+) -> tuple[Tensor, Tensor]:
+    import torch
+
+    if (inputs.ndim < 2 or weight.ndim != 2 or inputs.shape[-1] != weight.shape[1]
+            or targets.shape != inputs.shape[:-1] or not targets.numel() or not weight.shape[0]):
+        raise ValueError("Expected nonempty inputs [..., hidden], weight [classes, hidden], and aligned targets.")
+    if (inputs.dtype not in (torch.float32, torch.bfloat16) or weight.dtype != inputs.dtype
+            or targets.dtype != torch.long or weight.device != inputs.device or targets.device != inputs.device):
+        raise ValueError("Use matching FP32 or BF16 inputs and weight and same-device torch.long targets.")
+    flat, labels = inputs.flatten(0, -2), targets.reshape(-1)
+    if skip_ignored:
+        keep = labels.ne(ignore_index).nonzero(as_tuple=True)[0]
+        flat, labels = flat.index_select(0, keep), labels.index_select(0, keep)
+    return flat, labels
+
+
+def _precomputed_chunked_cross_entropy(
+    inputs: Tensor, weight: Tensor, targets: Tensor, *,
+    chunk_size: int, ignore_index: int, skip_ignored: bool, loss_weight: float,
+) -> Tensor:
+    flat, labels = _flatten_loss_inputs(inputs, weight, targets, ignore_index, skip_ignored)
+    return _chunked_loss_function().apply(flat, weight, labels, chunk_size, ignore_index, loss_weight)
 
 
 def chunked_linear_cross_entropy(
@@ -86,21 +139,11 @@ def chunked_linear_cross_entropy(
         raise ValueError("chunk_size must be a positive integer or None.")
     if type(skip_ignored) is not bool or (skip_ignored and chunk_size is None):
         raise ValueError("skip_ignored must be a boolean and requires a chunk size when enabled.")
-    if (inputs.ndim < 2 or weight.ndim != 2 or inputs.shape[-1] != weight.shape[1]
-            or targets.shape != inputs.shape[:-1] or not targets.numel() or not weight.shape[0]):
-        raise ValueError("Expected nonempty inputs [..., hidden], weight [classes, hidden], and aligned targets.")
-    if (inputs.dtype not in (torch.float32, torch.bfloat16) or weight.dtype != inputs.dtype
-            or targets.dtype != torch.long or weight.device != inputs.device or targets.device != inputs.device):
-        raise ValueError("Use matching FP32 or BF16 inputs and weight and same-device torch.long targets.")
-    flat = inputs.flatten(0, -2)
-    labels = targets.reshape(-1)
+    flat, labels = _flatten_loss_inputs(inputs, weight, targets, ignore_index, skip_ignored)
     if chunk_size is None:
         with torch.autocast(inputs.device.type, enabled=False):
             return F.cross_entropy(F.linear(flat, weight).float(), labels, ignore_index=ignore_index)
-    if skip_ignored:
-        keep = labels.ne(ignore_index).nonzero(as_tuple=True)[0]
-        flat, labels = flat.index_select(0, keep), labels.index_select(0, keep)
-    return _chunked_loss_function().apply(flat, weight, labels, chunk_size, ignore_index)
+    return _chunked_loss_function().apply(flat, weight, labels, chunk_size, ignore_index, None)
 
 
 @dataclass(frozen=True)

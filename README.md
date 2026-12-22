@@ -255,6 +255,68 @@ The budget covers the shared decoded pixel buffer. Loader queues, temporary deco
 
 For a smaller cache, pass `max_size=(width, height)` to downsize images before caching. This keeps their aspect ratio and leaves smaller images alone. The same resize also runs when an image misses the cache or when `max_bytes=0`. Keep random augmentation in your Dataset. Resizing changes the pixels available to your model, so validate model quality at the chosen size.
 
+### Cache decoded images on disk
+
+`PackedImageCache` writes decoded pixels and an index into an SSD directory. A worker opens read-only mappings on demand and evicts the least recently used mapping at its configured limit. Store the paths in the same order as your labels. The reader returns an independent PIL image for your usual online transforms. Keep the cache directory intact while readers are active and build a new cache when sources or deterministic preprocessing change.
+
+Install Pillow for the reader with `pip install "batchmargin[images]"`. For the tuner, use `pip install "batchmargin[image-tuning]"` to add process RAM sampling. The tuner builds temporary caches once per distinct shard size and removes them after trials. Use a scratch SSD with room for one decoded dataset per tested shard size.
+
+```python
+from contextlib import contextmanager
+
+import torch
+from torch.utils.data import DataLoader
+from batchmargin import PackedCacheConfig, PackedImageCache, tune_packed_image_cache
+
+MiB = 2**20
+configs = [PackedCacheConfig(size * MiB, mappings) for size in (64, 128) for mappings in (2, 4)]
+
+@contextmanager
+def make_trial(cache):
+    # Use the same seed, order, model, optimizer and augmentation in each trial.
+    train_batch = make_training_step_from_checkpoint()
+    loader = DataLoader(TrainingImages(cache, targets, augment), batch_size=8,
+                        num_workers=2, pin_memory=True)
+    batches = iter(loader)  # Provide at least nine full batches for this example.
+    try:
+        train_batch(next(batches))
+        torch.cuda.synchronize()
+
+        def timed_epoch():
+            for _ in range(8):
+                train_batch(next(batches))
+            torch.cuda.synchronize()
+            return 64
+
+        yield timed_epoch
+    finally:
+        del batches
+
+report = tune_packed_image_cache(
+    image_paths, "ssd/cache-scratch", configs, make_trial,
+    ram_budget_bytes=3 * 2**30, mode="L",
+)
+if report.recommended is not None:
+    with PackedImageCache.build(image_paths, "ssd/train-cache", config=report.recommended, mode="L") as cache:
+        train_with(TrainingImages(cache, targets, augment))
+```
+
+Use the usual `if __name__ == "__main__":` guard for scripts that start Windows DataLoader workers. Close workers before leaving the trial context or deleting a cache. Reopen an existing cache with `PackedImageCache("ssd/train-cache", max_open_mappings=2)`. Build destinations must be new. If one decoded image is larger than the shard size, increase the size or set `max_size`.
+
+The tuner selects the highest median images/s among configurations that stay within the sampled RAM budget in every repeat. RAM is summed resident memory of the caller and its child processes, including warmup and shared mapped pages that may be counted more than once. The budget is a selection gate rather than an OS limit. Run in a dedicated process to avoid unrelated workers affecting it. The mapping limit applies independently in each worker.
+
+On the RTX 5060 Laptop GPU, the 512-image DENTEX sweep used the same 1.17M CNN, batch 8, two pinned-memory loader workers, and matched online crop, flip, and brightness. Each row uses three full timed passes.
+
+| Cache | Open mappings per worker | Median images/s | Loader wait / batch | Peak summed RAM |
+| --- | ---: | ---: | ---: | ---: |
+| Joblib | Per image | 126.5 | 52.5 ms | 2.20 GiB |
+| 64 MiB shards | 2 | 150.2 | 42.4 ms | 2.23 GiB |
+| 64 MiB shards | 4 | 151.3 | 41.7 ms | 2.24 GiB |
+| 128 MiB shards | 2 | 161.7 | 38.1 ms | 2.23 GiB |
+| 128 MiB shards | 4 | 169.9 | 36.2 ms | 2.25 GiB |
+
+The 128 MiB cache built in 47.6 s and used 1.85 GiB on disk. With four mappings it beat Joblib by 24.9% in the median paired trial. The paired gain over 64 MiB shards with two mappings was 1.6% and varied across trials. All 512 augmented images and four audited AdamW updates matched the PNG path bit for bit. In a separate 512-image run, 64 MiB shards reduced peak summed RAM by 47% versus one packed file at a 7.6% median paired throughput cost.
+
 ## Run your workload from the CLI
 
 Put a factory in a Python file and return a `PreflightWorkload`. The CLI calls it once with the selected CUDA device as `device`, then uses its disposable callbacks for the trials.

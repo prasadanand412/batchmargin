@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "batchmargin"
-version = "0.26.0"
+version = "0.27.0"
 description = "Check and tune PyTorch training on CUDA with disposable benchmark runs."
 readme = "README.md"
 license = "MIT"
@@ -29,6 +29,7 @@ batchmargin = "batchmargin.cli:main"
 
 [project.optional-dependencies]
 images = ["Pillow"]
+image-tuning = ["Pillow", "psutil"]
 8bit = ["bitsandbytes>=0.51.0"]
 
 [tool.setuptools.packages.find]

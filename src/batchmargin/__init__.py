@@ -31,6 +31,10 @@ from .cuda_graph import CUDAGraphReport, CUDAGraphTrial, cuda_graph_step, tune_c
 from .resident import ResidentBatches, ResidentBatchReport, ResidentBatchTrial, resident_batches, tune_resident_batches
 from .feature_cache import FrozenFeatureCache, cache_frozen_features
 from .image_cache import DecodedImageCache
+from .packed_image_cache import (
+    PackedCacheConfig, PackedCacheReport, PackedCacheResult, PackedCacheTrial,
+    PackedImageCache, tune_packed_image_cache,
+)
 from .adamw import AdamWPairedSpeed, AdamWResult, AdamWTuningReport, tune_adamw
 from .adamw8bit import AdamW8bitQuality, AdamW8bitResult, AdamW8bitReport, tune_adamw8bit
 from .checkpoint_writer import BackgroundCheckpointWriter
@@ -127,6 +131,12 @@ __all__ = [
     "FrozenFeatureCache",
     "cache_frozen_features",
     "DecodedImageCache",
+    "PackedCacheConfig",
+    "PackedCacheReport",
+    "PackedCacheResult",
+    "PackedCacheTrial",
+    "PackedImageCache",
+    "tune_packed_image_cache",
     "AdamWResult",
     "AdamWPairedSpeed",
     "AdamWTuningReport",

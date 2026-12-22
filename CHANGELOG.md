@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.27.0 · 2026-12-22
+
+### Added
+
+- `PackedImageCache` stores decoded image pixels in reusable SSD shards. Each DataLoader worker maps shards on demand and evicts old mappings at its configured limit. Augmentation can still run online.
+- `tune_packed_image_cache()` compares shard sizes and mapping limits, then picks the fastest median image throughput that fits the sampled process-tree RAM budget in every trial. Install the optional `image-tuning` extra for RAM sampling.
+
+### Benchmarks
+
+- On the RTX 5060 Laptop GPU, 128 MiB shards with four mappings per worker reached 169.9 images/s on the 512-image DENTEX CNN workload, a 24.9% median paired gain over Joblib. All 512 augmented images and four AdamW updates matched the PNG path bit for bit.
+
 ## 0.26.0 · 2026-12-21
 
 ### Added

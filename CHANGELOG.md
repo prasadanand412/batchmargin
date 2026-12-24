@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.28.0 · 2026-12-24
+
+### Added
+
+- `offloaded_adamw()` stores selected FP32 AdamW moments in pinned host memory and stages one tensor at a time for fused CUDA updates.
+- `tune_adamw_state_offload()` recommends offload only when fused AdamW exceeds the VRAM cap, offload fits every trial, and identical-gradient replay matches parameters, moments and step counters exactly.
+
+### Benchmarks
+
+- On the RTX 5060 Laptop GPU, the BF16 320 × 320 DENTEX ViT at 2 × 32 exceeded the 2,900 MiB cap with fused AdamW. Offloading 12 tensors reached 272.9 images/s at 2,886 MiB peak reserved with 216 MiB of pinned optimizer RAM. Two replayed updates matched fused AdamW bit for bit.
+
 ## 0.27.0 · 2026-12-22
 
 ### Added

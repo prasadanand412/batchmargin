@@ -525,6 +525,39 @@ if (choice := report.recommended) is not None:
 
 Use a flat parameter iterable and the same common AdamW arguments (`lr`, `betas`, `eps`, and `weight_decay`) in the timing, AP, and application paths. Recreate the model with the same parameter order to resume a hybrid optimizer checkpoint. Its state dictionary contains a fused and an 8-bit optimizer state. The quality report includes each evaluated candidate and verifies equal update counts across matched seeds.
 
+### Offload selected FP32 AdamW moments
+
+Use `tune_adamw_state_offload()` when fused AdamW exceeds your VRAM cap and you want to preserve FP32 optimizer state. The offloaded path keeps the selected tensors' two moments in pinned host memory and stages one tensor at a time through a reusable CUDA buffer pair. It runs the fused AdamW update on the GPU. `offload_tensors` selects that many of the largest trainable parameters. Timings include the transfer cost.
+
+```python
+from batchmargin import AdamWOffloadRun, offloaded_adamw, tune_adamw_state_offload
+
+# make_model() and make_training_batches() return fresh, matched inputs.
+def make_run(make_optimizer):
+    model = make_model().cuda()
+    make_optimizer(model.parameters(), lr=1e-3)
+    batches = iter(make_training_batches())
+
+    def backward():
+        # Run forward/backward for all microbatches and return the mean loss.
+        return backward_effective_batch(model, next(batches))
+
+    return AdamWOffloadRun(model, backward)
+
+report = tune_adamw_state_offload(
+    make_run, batch_size=64, budget_bytes=2_900 * 2**20,
+    offload_tensors=12, audit_budget_bytes=4_400 * 2**20,
+)
+print(report.summary())
+
+if report.recommended is not None:
+    optimizer = offloaded_adamw(model.parameters(), offload_tensors=report.recommended, lr=1e-3)
+```
+
+The tuner zeros gradients and steps AdamW once per callback. Use the returned optimizer with your normal `zero_grad()`, `backward()` and `step()` training loop. A switch requires every offloaded timing trial to fit, the separate fused reference to exceed the cap, and every audited parameter and optimizer state tensor to match byte for byte after replaying the same gradients. The reference can use additional VRAM for the audit. `audit_budget_bytes` limits that diagnostic run.
+
+The optimizer uses one flat group of contiguous FP32 parameters on one CUDA device. Use one CUDA stream with BF16 autocast or FP32 training. Restore optimizer checkpoints into the same parameter order and offload selection. Pinned moments read through `state_dict()` are synchronized first.
+
 ## Tune activation checkpointing
 
 `tune_checkpointing()` tests checkpointing off and the named block setups you supply. It recommends the fastest measured setup that stays below your PyTorch peak reserved VRAM budget in every timing trial and passes a gradient and registered-buffer check. Use a fresh-state factory with a representative fixed batch, like the factory for the AdamW tuner.
@@ -1222,6 +1255,18 @@ Four paired RTX 5060 Laptop GPU trials compared the policies at BF16, 2 × 32, w
 | Hybrid, 12 tensors | 267.8 | 2,626.5 / 2,834 MiB | 53.95% |
 
 The twelve-tensor hybrid saved 182 MiB reserved and ran 1.9% slower by median paired difference. Timing ranges overlapped. Both hybrid policies passed the ±1-point held-out margin on the 138-image holdout at 80 updates over five matched seeds. The paired 95% interval for the twelve-tensor policy minus fused was −0.16 to +0.42 percentage points.
+
+### Selective FP32 AdamW offload on the 320 × 320 DENTEX ViT
+
+Three paired trials on the RTX 5060 Laptop GPU used BF16, two microbatches of 32, checkpointing off, and a 2,900 MiB allocator cap. The fused reference hit CUDA OOM after one update under the cap, so its throughput was measured separately with a 4,400 MiB cap.
+
+| Optimizer | Median images/s | Median optimizer step | Peak allocated / reserved MiB | Pinned optimizer RAM |
+| --- | ---: | ---: | ---: | ---: |
+| Fused AdamW, diagnostic | 318.0 | 8.45 ms | 2,789 / 3,016 | 0 MiB |
+| 12-tensor 8-bit hybrid | 314.0 | 10.52 ms | 2,629 / 2,834 | 0 MiB |
+| 12-tensor FP32 state offload | 272.9 | 41.62 ms | 2,589 / 2,886 | 216 MiB |
+
+Both candidates completed every capped trial. Offload matched fused AdamW bit for bit across two identical-gradient updates, including 152 weight-update tensors, 304 moment tensors, and all step counters. It was 13.1% slower than the 8-bit hybrid in the median paired trial.
 
 ### Activation checkpointing on a ViT
 

@@ -36,6 +36,9 @@ from .packed_image_cache import (
     PackedImageCache, tune_packed_image_cache,
 )
 from .adamw import AdamWPairedSpeed, AdamWResult, AdamWTuningReport, tune_adamw
+from .adamw_offload import (
+    AdamWOffloadReport, AdamWOffloadRun, AdamWOffloadTrial, offloaded_adamw, tune_adamw_state_offload,
+)
 from .adamw8bit import AdamW8bitQuality, AdamW8bitResult, AdamW8bitReport, tune_adamw8bit
 from .checkpoint_writer import BackgroundCheckpointWriter
 from .checkpointing import CheckpointResult, CheckpointTuningReport, checkpoint_blocks, tune_checkpointing
@@ -141,6 +144,11 @@ __all__ = [
     "AdamWPairedSpeed",
     "AdamWTuningReport",
     "tune_adamw",
+    "AdamWOffloadReport",
+    "AdamWOffloadRun",
+    "AdamWOffloadTrial",
+    "offloaded_adamw",
+    "tune_adamw_state_offload",
     "AdamW8bitQuality",
     "AdamW8bitResult",
     "AdamW8bitReport",

@@ -29,6 +29,7 @@ class LossAccumulationConfig:
     chunk_size: int | None = None
     skip_ignored: bool = field(default=False, kw_only=True)
     precompute_gradients: bool = field(default=False, kw_only=True)
+    skip_final_block_rows: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if type(self.microbatch_size) is not int or self.microbatch_size < 1:
@@ -39,6 +40,8 @@ class LossAccumulationConfig:
             raise ValueError("skip_ignored must be a boolean and requires a chunk size when enabled.")
         if type(self.precompute_gradients) is not bool or (self.precompute_gradients and self.chunk_size is None):
             raise ValueError("precompute_gradients must be a boolean and requires a chunk size when enabled.")
+        if type(self.skip_final_block_rows) is not bool or (self.skip_final_block_rows and not self.skip_ignored):
+            raise ValueError("skip_final_block_rows must be a boolean and requires skip_ignored=True.")
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,8 @@ class LossAccumulationRun:
 
     For skip-ignored and precomputed-gradient candidates, supply linear_head
     returning features and the bias-free head weight before vocabulary projection.
+    For final-block skipping, final_block_head receives the same slice and
+    its flattened valid token indices. Return only those rows in index order.
     """
 
     model: Module
@@ -55,6 +60,7 @@ class LossAccumulationRun:
     loss: Callable[[slice, int | None], Tensor]
     ignore_index: int = -100
     linear_head: Callable[[slice], tuple[Tensor, Tensor]] | None = field(default=None, kw_only=True)
+    final_block_head: Callable[[slice, Tensor], tuple[Tensor, Tensor]] | None = field(default=None, kw_only=True)
 
 
 def _prepare_step(run: LossAccumulationRun, config: LossAccumulationConfig) -> Callable[[], Tensor]:
@@ -76,33 +82,45 @@ def _prepare_step(run: LossAccumulationRun, config: LossAccumulationConfig) -> C
         stop = min(start + config.microbatch_size, rows)
         count = sum(counts[start:stop])
         if count:
-            parts.append((slice(start, stop), count / valid))
+            parts.append((slice(start, stop), count / valid, count))
 
     if config.skip_ignored or config.precompute_gradients:
         linear_head = run.linear_head
         if linear_head is None:
             raise ValueError("skip_ignored and precompute_gradients candidates require LossAccumulationRun.linear_head.")
 
-        def weighted_loss(rows_slice, portion):
-            features, weight = linear_head(rows_slice)
+        final_block_head = run.final_block_head
+        if config.skip_final_block_rows and final_block_head is None:
+            raise ValueError("skip_final_block_rows requires LossAccumulationRun.final_block_head.")
+
+        def weighted_loss(rows_slice, portion, count):
+            labels = targets[rows_slice]
+            skip = config.skip_ignored and not config.skip_final_block_rows
+            if config.skip_final_block_rows and count < labels.numel():
+                labels = labels.reshape(-1)
+                keep = labels.ne(run.ignore_index).nonzero(as_tuple=True)[0]
+                features, weight = final_block_head(rows_slice, keep)
+                labels = labels.index_select(0, keep)
+            else:
+                features, weight = linear_head(rows_slice)
             if config.precompute_gradients:
                 return _precomputed_chunked_cross_entropy(
-                    features, weight, targets[rows_slice], chunk_size=config.chunk_size,
-                    ignore_index=run.ignore_index, skip_ignored=config.skip_ignored, loss_weight=portion,
+                    features, weight, labels, chunk_size=config.chunk_size,
+                    ignore_index=run.ignore_index, skip_ignored=skip, loss_weight=portion,
                 )
             return chunked_linear_cross_entropy(
-                features, weight, targets[rows_slice], chunk_size=config.chunk_size,
-                ignore_index=run.ignore_index, skip_ignored=True,
+                features, weight, labels, chunk_size=config.chunk_size,
+                ignore_index=run.ignore_index, skip_ignored=skip,
             ) * portion
     else:
-        def weighted_loss(rows_slice, portion):
+        def weighted_loss(rows_slice, portion, count):
             return run.loss(rows_slice, config.chunk_size) * portion
 
     def step() -> Tensor:
         run.optimizer.zero_grad(set_to_none=True)
         total = None
-        for rows_slice, portion in parts:
-            scaled = weighted_loss(rows_slice, portion)
+        for rows_slice, portion, count in parts:
+            scaled = weighted_loss(rows_slice, portion, count)
             scaled.backward()
             detached = scaled.detach()
             total = detached if total is None else total + detached
@@ -122,12 +140,14 @@ class LossAccumulationResult(ChunkedCEResult):
     microbatch_size: int = field(kw_only=True)
     skip_ignored: bool = field(default=False, kw_only=True)
     precompute_gradients: bool = field(default=False, kw_only=True)
+    skip_final_block_rows: bool = field(default=False, kw_only=True)
 
     @property
     def config(self) -> LossAccumulationConfig:
         return LossAccumulationConfig(
             self.microbatch_size, self.chunk_size,
             skip_ignored=self.skip_ignored, precompute_gradients=self.precompute_gradients,
+            skip_final_block_rows=self.skip_final_block_rows,
         )
 
 
@@ -156,7 +176,9 @@ class LossAccumulationReport:
             if failed:
                 audit += f" [{', '.join(failed)}]"
             chunk = str(config.chunk_size or "full")
-            if config.skip_ignored:
+            if config.skip_final_block_rows:
+                chunk += " (skip final-block rows)"
+            elif config.skip_ignored:
                 chunk += " (skip ignored)"
             if config.precompute_gradients:
                 chunk += " (precomputed gradients)"
@@ -193,6 +215,8 @@ def tune_loss_accumulation(
     Skip-ignored and precomputed-gradient candidates use the run's linear_head
     callback with matching targets. Supply a fixed batch with a representative
     ignored-target ratio.
+    Final-block skipping requires final_block_head to preserve full attention
+    context and return the requested rows before vocabulary projection.
     """
     import torch
 
@@ -259,7 +283,8 @@ def tune_loss_accumulation(
     results = tuple(
         LossAccumulationResult(config.chunk_size, tuple(trials[config]), audits.get(config),
                                microbatch_size=config.microbatch_size, skip_ignored=config.skip_ignored,
-                               precompute_gradients=config.precompute_gradients)
+                               precompute_gradients=config.precompute_gradients,
+                               skip_final_block_rows=config.skip_final_block_rows)
         for config in configs
     )
     eligible = (row for row in results if row.fits and row.audit is not None and row.audit.passed)

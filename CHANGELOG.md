@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.29.0 · 2026-12-25
+
+### Added
+
+- `LossAccumulationConfig(skip_final_block_rows=True)` lets the joint tuner skip ignored rows after final attention. Supply `LossAccumulationRun.final_block_head`, enable `skip_ignored` and set a positive chunk size. The callback must preserve full attention context.
+- The tuner checks peak reserved VRAM on every trial and compares loss, gradients and optimizer updates against full logits before recommending a candidate.
+
+### Benchmarks
+
+- On the RTX 5060 Laptop GPU, the 37.8M BF16 Transformer with 75% ignored targets gained 9.8% median paired throughput over precomputed skip-ignored loss. Peak allocated / reserved VRAM fell from 1,396 / 1,480 MiB to 1,252 / 1,324 MiB. At 90% ignored, the gain was 15.4%.
+
 ## 0.28.0 · 2026-12-24
 
 ### Added

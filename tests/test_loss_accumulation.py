@@ -89,6 +89,55 @@ class LossAccumulationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "require LossAccumulationRun.linear_head"):
             accumulated_cross_entropy_step(run, LossAccumulationConfig(2, 2, precompute_gradients=True))
 
+    def test_final_block_preserves_context_and_local_indices(self):
+        x = torch.arange(30, dtype=torch.float32).reshape(5, 2, 3) / 30
+        y = torch.tensor([[-7, 1], [2, -7], [-7, -7], [-7, -7], [0, 1]])
+        initial = torch.nn.Linear(3, 3, bias=False).state_dict()
+        calls = []
+
+        def make_run():
+            model = torch.nn.Linear(3, 3, bias=False)
+            model.load_state_dict(initial)
+            opt = torch.optim.AdamW(model.parameters())
+
+            def head(rows):
+                return x[rows].cumsum(dim=1), model.weight
+
+            def selected(rows, keep):
+                calls.append((rows, keep.tolist()))
+                features, weight = head(rows)
+                return features.flatten(0, 1).index_select(0, keep), weight
+
+            def loss(rows, chunk):
+                return chunked_linear_cross_entropy(*head(rows), y[rows], chunk_size=chunk, ignore_index=-7)
+
+            return LossAccumulationRun(model, opt, y, loss, -7, linear_head=head, final_block_head=selected)
+
+        for precompute in (False, True):
+            calls.clear()
+            ref, candidate = make_run(), make_run()
+            options = dict(skip_ignored=True, precompute_gradients=precompute)
+            expected = accumulated_cross_entropy_step(ref, LossAccumulationConfig(2, 2, **options))
+            actual = accumulated_cross_entropy_step(
+                candidate, LossAccumulationConfig(2, 2, skip_final_block_rows=True, **options),
+            )
+            self.assertEqual(calls, [(slice(0, 2), [1, 2])])
+            torch.testing.assert_close(actual, expected)
+            torch.testing.assert_close(candidate.model.weight.grad, ref.model.weight.grad)
+            torch.testing.assert_close(candidate.model.weight, ref.model.weight)
+
+    def test_final_block_requires_opt_in_and_callback(self):
+        with self.assertRaisesRegex(ValueError, "skip_ignored"):
+            LossAccumulationConfig(2, 2, skip_final_block_rows=True)
+        model = torch.nn.Linear(3, 4, bias=False)
+        run = LossAccumulationRun(model, torch.optim.SGD(model.parameters(), lr=.1),
+                                  torch.tensor([0, -100]), lambda rows, chunk: None,
+                                  linear_head=lambda rows: (torch.ones(2, 3), model.weight))
+        with self.assertRaisesRegex(ValueError, "final_block_head"):
+            accumulated_cross_entropy_step(run, LossAccumulationConfig(
+                2, 2, skip_ignored=True, skip_final_block_rows=True,
+            ))
+
     @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_allocator_backend() == "native",
                          "Native CUDA allocator required")
     def test_selects_fastest_fit_with_matching_gradients_and_updates(self):
@@ -123,8 +172,12 @@ class LossAccumulationTests(unittest.TestCase):
                     weight = weight + (weight - weight.detach())
                 return x[rows], weight
 
+            def selected(rows, keep):
+                features, weight = linear_head(rows)
+                return features.index_select(0, keep), weight
+
             return LossAccumulationRun(
-                model, optimizer, y, loss, linear_head=linear_head,
+                model, optimizer, y, loss, linear_head=linear_head, final_block_head=selected,
             )
 
         reference = LossAccumulationConfig(4)
@@ -133,18 +186,25 @@ class LossAccumulationTests(unittest.TestCase):
         configs += tuple(
             LossAccumulationConfig(rows, 4, skip_ignored=True, precompute_gradients=True) for rows in (5, 7, 12)
         )
+        configs += tuple(
+            LossAccumulationConfig(rows, 4, skip_ignored=True, precompute_gradients=True,
+                                   skip_final_block_rows=True) for rows in (5, 7, 12)
+        )
         budget = 256 * 2**20
         before = torch.cuda.get_per_process_memory_fraction()
         report = tune_loss_accumulation(
             make_run, configs, reference=reference, tokens=12, budget_bytes=budget,
             repeats=2, warmup_steps=1, measured_steps=2,
         )
-        baseline, slow, wrong, regular, wrong_loss, over, skipped, wrong_precomputed, over_precomputed, fast = report.results
-        self.assertEqual(report.recommended, fast.config, report.summary())
+        (baseline, slow, wrong, regular, wrong_loss, over, skipped, wrong_precomputed, over_precomputed,
+         fast, wrong_final, over_final, final) = report.results
+        self.assertIn(report.recommended, (fast.config, final.config), report.summary())
+        self.assertTrue(final.config.skip_final_block_rows)
+        self.assertIn("skip final-block rows", report.summary())
         self.assertTrue(fast.config.precompute_gradients)
-        for row in (baseline, slow, regular, skipped, fast):
+        for row in (baseline, slow, regular, skipped, fast, final):
             self.assertTrue(row.fits and row.audit.passed)
-        for row in (wrong, wrong_precomputed):
+        for row in (wrong, wrong_precomputed, wrong_final):
             self.assertLess(row.audit.loss_error, .001)
             self.assertGreater(row.audit.relative_gradient_error, .01)
             self.assertGreater(row.audit.relative_update_error, .01)
@@ -156,7 +216,7 @@ class LossAccumulationTests(unittest.TestCase):
         self.assertFalse(wrong_loss.audit.passed)
         self.assertIn("skip ignored", report.summary())
         self.assertIn("precomputed gradients", report.summary())
-        for row in (over, over_precomputed):
+        for row in (over, over_precomputed, over_final):
             self.assertFalse(row.fits)
             self.assertIsNone(row.audit)
         self.assertEqual(torch.cuda.get_per_process_memory_fraction(), before)

@@ -825,6 +825,52 @@ The joint tuner was also verified on the same GPU and model with a fixed calibra
 
 Use it with a causal model and right-padded data. Supply CPU `torch.long` inputs, already aligned next-token targets, and the real lengths, including prompt context. Targets after each length must use the ignore index. The callback returns the mean loss over supervised targets. CPU batch planning is outside the timed window. Transfers, forward, backward, and optimizer updates are included.
 
+### Skip ignored rows in the final Transformer block
+
+Add `skip_final_block_rows=True` alongside `skip_ignored=True` and a positive chunk size. The tuner passes `final_block_head(rows, keep)` the microbatch slice and a 1D tensor of valid token indices local to that slice, flattened in row-major order. Return the selected features in that order and the same bias-free vocabulary weight as `linear_head`. Fully supervised slices use `linear_head` directly. Fully ignored slices are skipped.
+
+For the two-block causal Transformer used in the benchmark, add this callback inside `training_run` above. Adapt the names and attention settings to your model. Preserve all context through the final attention operation. Only skip work after the last operation that mixes tokens. This example assumes a tokenwise feed-forward network, tokenwise normalization, and no auxiliary loss on ignored positions.
+
+```python
+    import torch
+    from torch.nn import functional as F
+
+    def final_block_head(rows, keep):
+        block = model.blocks[-1]
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            x = model.blocks[0](model.embed(input_ids[rows]))
+            batch, length, width = x.shape
+            qkv = block.qkv(block.norm1(x)).view(batch, length, 3, 8, 64)
+            q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+            attended = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            context = attended.transpose(1, 2).reshape(-1, width).index_select(0, keep)
+            residual = x.reshape(-1, width).index_select(0, keep)
+            h = residual + block.output(context)
+            features = model.norm(h + block.ff(block.norm2(h)))
+        return features.bfloat16(), model.lm_head.weight.bfloat16()
+
+    return LossAccumulationRun(model, optimizer, labels, loss, linear_head=linear_head,
+                               final_block_head=final_block_head)
+```
+
+Use the same autocast settings for the ordinary `linear_head`. Include this candidate in the list passed to `tune_loss_accumulation()` and use the recommended configuration with `accumulated_cross_entropy_step()` as above.
+
+```python
+LossAccumulationConfig(64, 1024, skip_ignored=True, precompute_gradients=True,
+                       skip_final_block_rows=True)
+```
+
+The RTX 5060 Laptop GPU benchmark used the 37.8M Transformer, BF16, fused AdamW, 16,384 token slots per update, and a 3,000 MiB cap. Both paths used 1,024-token chunks and precomputed gradients. The baseline removed ignored rows immediately before vocabulary projection. Rates count all token slots. Gains are medians of six paired throughput ratios.
+
+| Ignored targets | Baseline slots/s | Final block slots/s | Paired gain | Baseline allocated / reserved MiB | Final block allocated / reserved MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0% | 107,097 | 107,370 | +0.02% | 1,404 / 1,476 | 1,404 / 1,476 |
+| 50% | 170,797 | 178,182 | +7.5% | 1,404 / 1,480 | 1,308 / 1,388 |
+| 75% | 243,249 | 269,400 | +9.8% | 1,396 / 1,480 | 1,252 / 1,324 |
+| 90% | 334,256 | 378,403 | +15.4% | 1,391 / 1,460 | 1,219 / 1,304 |
+
+All trials fit. At updates 1 and 4, the largest differences against the matched baseline were 0.0000324 in loss, 0.244% in gradient relative L2 and 0.267% in AdamW update relative L2. The tuner separately checks each candidate against full logits.
+
 ```python
 from batchmargin import CausalTokenBatch, length_microbatch_step, tune_length_microbatching
 

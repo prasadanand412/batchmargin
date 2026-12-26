@@ -157,7 +157,7 @@ def tune_adamw(
     groups and reloads the initial model state before each trial. Make any
     randomness in batch preparation repeatable. The tuner controls Torch RNG.
 
-    Optimizer verification replays copies of the baseline gradients through
+    Optimizer verification replays the same baseline gradients through
     each variant and compares parameter changes and AdamW state after one and
     verify_steps updates. This uses extra GPU memory outside the benchmark.
     A separate training-path check recomputes gradients for each variant and
@@ -261,8 +261,9 @@ def tune_adamw(
         for step in range(1, verify_steps + 1):
             backward()
             for name in optimized_names:
-                gradient = reference[name].grad
-                candidate[name].grad = None if gradient is None else gradient.detach().clone()
+                # These unscaled, non-differentiable AdamW variants only read gradients.
+                # Clearing the candidate with set_to_none leaves the baseline intact.
+                candidate[name].grad = reference[name].grad
             reference_optimizer.step()
             candidate_optimizer.step()
             candidate_optimizer.zero_grad(set_to_none=True)
@@ -276,6 +277,7 @@ def tune_adamw(
                     return "non-finite parameters or AdamW state during optimizer replay"
                 changed |= bool(torch.count_nonzero(expected[0]))
                 issue = mismatch(name, actual, expected, step)
+                del actual, expected
                 if issue is not None:
                     return issue
             if not changed:
@@ -307,6 +309,7 @@ def tune_adamw(
                 snapshot[name] = actual
             elif difference is None:
                 difference = mismatch(name, actual, expected[name], steps)
+            del actual
         if difference is not None:
             return None, difference
         return (snapshot, None) if changed else (None, "no parameters changed")

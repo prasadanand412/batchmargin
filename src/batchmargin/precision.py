@@ -336,11 +336,15 @@ def tune_precision(
                 }
                 if bool(loss.isfinite()) and values and all(bool(g.isfinite().all()) for g in values.values()):
                     return values
+                del values
                 if restore is not None:
                     restore()
         return None
 
     def describe(mode, baseline):
+        if mode == "fp32" and baseline is not None:
+            # The strict FP32 pass already checked every reference gradient.
+            return "finite", 0., 1.
         try:
             candidate = gradients(mode)
         except torch.cuda.OutOfMemoryError:
@@ -364,6 +368,7 @@ def tune_precision(
                 similarities.append(max(-1., min(1., a.dot(b).item() / (norm * other_norm))))
             else:
                 similarities.append(0.)
+            del a, b
         error, cosine = max(errors), min(similarities)
         failures = []
         if max_relative_gradient_error is not None and error > max_relative_gradient_error:

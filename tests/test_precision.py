@@ -126,11 +126,20 @@ class PrecisionTests(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_cuda_tuner_defaults_to_short_test_without_quality_claim(self):
         inputs = torch.ones(8, 4, device="cuda")
+        fp32_calls = 0
 
         def factory():
             model = torch.nn.Linear(4, 2, device="cuda")
-            return OneBatchRun(model, torch.optim.SGD(model.parameters(), lr=.001),
-                               lambda: model(inputs).float().square().mean())
+
+            def loss():
+                nonlocal fp32_calls
+                matmul = torch.backends.cuda.matmul
+                strict = matmul.fp32_precision == "ieee" if hasattr(matmul, "fp32_precision") else not matmul.allow_tf32
+                if not torch.is_autocast_enabled("cuda") and strict:
+                    fp32_calls += 1
+                return model(inputs).float().square().mean()
+
+            return OneBatchRun(model, torch.optim.SGD(model.parameters(), lr=.001), loss)
 
         flags = [torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32]
         settings = dict(batch_size=8, budget_bytes=512 * 2**20, warmup_steps=1, measured_steps=2, repeats=2)
@@ -142,6 +151,7 @@ class PrecisionTests(unittest.TestCase):
         self.assertEqual(flags, [torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32])
         self.assertTrue(report.results[0].fits_budget)
         self.assertEqual(report.results[0].worst_relative_gradient_error, 0.)
+        self.assertEqual(fp32_calls, 2 * (1 + 2) + 1)  # Timed runs plus one reference audit.
 
 
     @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.is_bf16_supported(), "CUDA BF16 required")

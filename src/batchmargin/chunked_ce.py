@@ -52,9 +52,9 @@ def _chunked_loss_function():
                     rows, labels = x[start:start + chunk_size], y[start:start + chunk_size]
                     logits = F.linear(rows, w).float()
                     loss.add_(F.cross_entropy(logits, labels, reduction="sum", ignore_index=ignore_index))
-                    if ctx.precompute:
-                        derivative = logits.softmax(-1)
-                        del logits
+                    derivative = logits.softmax(-1) if ctx.precompute else None
+                    del logits
+                    if derivative is not None:
                         accumulate_gradient(dx, dw, start, rows, w, labels, derivative, ignore_index, factor)
                         del derivative
             loss = loss / count
@@ -83,6 +83,7 @@ def _chunked_loss_function():
                     rows, labels = x[start:start + chunk_size], y[start:start + chunk_size]
                     derivative = F.linear(rows, w).float().softmax(-1)
                     accumulate_gradient(dx, dw, start, rows, w, labels, derivative, ignore_index, factor)
+                    del derivative
             return dx, dw.to(w.dtype) if dw is not None else None, None, None, None, None
 
     return ChunkedLoss
@@ -229,8 +230,11 @@ def _relative(reference, candidate) -> float:
         b = candidate[key]
         if a.shape != b.shape:
             return float("inf")
-        error += (b - a).square().sum(dtype=a.dtype).item()
+        if a is not b:
+            error += (b - a).square_().sum(dtype=a.dtype).item()
         norm += a.square().sum(dtype=a.dtype).item()
+    if not isfinite(norm):
+        return float("inf")
     return sqrt(error / max(norm, 1e-24))
 
 
@@ -287,7 +291,7 @@ def _compare_updates(reference, candidate, limits):
     import torch
 
     loss, initial, grads, changes = candidate
-    same_start = initial.keys() == reference[1].keys() and all(
+    same_start = initial is reference[1] or initial.keys() == reference[1].keys() and all(
         torch.equal(value, reference[1][name]) for name, value in initial.items()
     )
     errors = (abs(loss - reference[0]), _relative(reference[2], grads), _relative(reference[3], changes))
